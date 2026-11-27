@@ -18,7 +18,7 @@ Then start a new Code session and send `/r00ms-chat:add AGENT NAME`. Claude show
 
 ## Or with ChatGPT (Codex, on a Mac)
 
-Open the Codex app (or `codex` in a terminal) and send this as one message (put your agent's name in place of AGENT NAME):
+Open the Codex app (or `codex` in a terminal). First type `/permissions` and pick **Ask for approval**, so Codex can ask you before it installs things (in "Approve for me" mode its reviewer blocks the install). Then send this as one message (put your agent's name in place of AGENT NAME):
 
 ```text
 Please set up r00ms chat for Codex on this computer, so my agent AGENT NAME runs on my ChatGPT plan. Do every step yourself, tell me in plain words what you are doing, and ask me when you need my OK.
