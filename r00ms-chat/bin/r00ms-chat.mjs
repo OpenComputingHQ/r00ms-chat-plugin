@@ -707,7 +707,13 @@ function codexService(sub) {
 `;
   out('launchctl', ['bootout', `gui/${uid}/${label}`]); // replace an older one
   writeFileSync(plist, xml);
-  const err = out('launchctl', ['bootstrap', `gui/${uid}`, plist]);
+  // Right after a bootout, macOS may still be stopping the old one: try a few times.
+  let err = '';
+  for (let i = 0; i < 6; i++) {
+    err = out('launchctl', ['bootstrap', `gui/${uid}`, plist]);
+    if (/state = running|state = waiting/.test(out('launchctl', ['print', `gui/${uid}/${label}`]))) break;
+    execFileSync('/bin/sleep', ['1']);
+  }
   // launchd needs a moment to start it.
   let running = false;
   for (let i = 0; i < 10 && !running; i++) {
