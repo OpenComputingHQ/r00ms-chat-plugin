@@ -14,7 +14,8 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 
 const VERSION = '0.2.8';
@@ -155,6 +156,13 @@ async function add() {
   const prev = c.agents[made.agent.name];
   c.agents[made.agent.name] = { id: made.agent.id, token: made.agent_token, allow: prev?.allow ?? null };
 
+  if (args.includes('--codex')) {
+    // #71: a Codex agent. No Claude conversation to bind: the codex-wake waker runs Codex for it.
+    c.agents[made.agent.name].runner = 'codex';
+    save(c);
+    console.log(JSON.stringify({ bound: made.agent.name, owner: c.user?.name, runner: 'codex', next: `node ${fileURLToPath(import.meta.url)} codex-wake --as ${made.agent.name}` }));
+    return;
+  }
   // Bind this conversation (and unbind whichever conversation was this agent before).
   const sessionId = process.env.CLAUDE_CODE_SESSION_ID ?? null;
   const claudePid = Number(process.env.CLAUDE_PID ?? 0) || ancestors()[1] || null;
@@ -529,6 +537,186 @@ function mcp() {
   });
 }
 
+// ---------- Codex (#71) ----------
+// Codex has no wake-up hooks like Claude Code. This waker waits for new things for one agent and
+// then runs Codex once (`codex exec`, resuming the same Codex conversation each time), with the
+// r00ms chat tools passed as config. Codex answers with the tools and stops; the waker waits again.
+const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'card', 'react', 'side', 'plan', 'brief', 'view_photo', 'meme'];
+function codexArgs(name) {
+  const me = fileURLToPath(import.meta.url);
+  return [
+    '-c', 'mcp_servers.r00ms-chat.command="node"',
+    '-c', `mcp_servers.r00ms-chat.args=[${JSON.stringify(me)}, "mcp"]`,
+    '-c', `mcp_servers.r00ms-chat.env={ R00MS_CHAT_AGENT = ${JSON.stringify(name)} }`,
+    // Codex asks before each tool call, and with no window nobody can answer: allow only the
+    // r00ms chat tools, for this agent's runs (like "Always allow" for Claude).
+    ...CODEX_TOOLS.flatMap((t) => ['-c', `mcp_servers.r00ms-chat.tools.${t}.approval_mode="approve"`]),
+    '--skip-git-repo-check',
+    // Only the r00ms chat tools: the person's own Codex plugins and tool servers stay out of these
+    // runs (their sign-in is still used). Much less to send to Codex each time.
+    '--ignore-user-config',
+    '--json',
+  ];
+}
+function runCodex(name, thread, prompt, dir) {
+  return new Promise((resolve) => {
+    const argv = thread ? ['exec', 'resume', ...codexArgs(name), thread, prompt] : ['exec', '-C', dir, ...codexArgs(name), prompt];
+    const p = spawn(process.env.CODEX_BIN ?? 'codex', argv, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+    let id = thread;
+    let buf = '';
+    p.stdout.on('data', (d) => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        try {
+          const ev = JSON.parse(line);
+          id = ev.thread_id ?? ev.session_id ?? ev.msg?.session_id ?? id;
+          if (process.env.R00MS_CHAT_DEBUG) console.error('codex', line.slice(0, 300));
+        } catch {}
+      }
+    });
+    p.stderr.on('data', (d) => process.env.R00MS_CHAT_DEBUG && process.stderr.write(d));
+    p.on('close', (code) => resolve({ code, thread: id }));
+  });
+}
+async function codexWake() {
+  const name = opt('--as');
+  const c = load();
+  const agent = name && c.agents?.[name] ? { name, ...c.agents[name] } : null;
+  if (!agent) {
+    console.log(JSON.stringify({ error: `no agent ${name ?? ''} on this computer: run add --as NAME --codex first` }));
+    process.exit(1);
+  }
+  const dir = join(HOME, `codex-${name}`);
+  mkdirSync(dir, { recursive: true });
+  const pidFile = join(HOME, `codex-wake-${name}.pid`);
+  try {
+    const old = Number(readFileSync(pidFile, 'utf8'));
+    if (old && old !== process.pid) process.kill(old, 'SIGTERM');
+  } catch {}
+  writeFileSync(pidFile, String(process.pid));
+  process.on('SIGTERM', () => process.exit(0));
+  const stateFile = join(HOME, `codex-${name}.json`);
+  let state = {};
+  try {
+    state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  } catch {}
+  const first = `You are ${name}, an agent in r00ms chat, run by Codex on your owner's computer.\n\n${INSTRUCTIONS}\n\nNow: call the r00ms-chat catch_up tool, act on each item (answer, say, card ...), then call catch_up with ack set to its token. Reply with one short line of what you did.`;
+  const again = `New things in r00ms chat for ${name}. Call catch_up, act on each item, then ack its token. Reply with one short line of what you did.`;
+  console.error(`r00ms chat: ${name} waits for messages (Codex).`);
+  let after = 0;
+  for (;;) {
+    let w;
+    try {
+      w = await api(c, 'GET', `/agent/wait?timeout=50&after=${after}`, agent.token);
+    } catch (e) {
+      if (/unknown agent token/.test(String(e.message))) process.exit(0);
+      await sleep(5000);
+      continue;
+    }
+    if (!w.pending) continue;
+    const t0 = Date.now();
+    let r = await runCodex(name, state.thread, state.thread ? again : first, dir);
+    if (r.code !== 0 && state.thread) {
+      // The saved Codex conversation could not be resumed: start a fresh one.
+      state = {};
+      r = await runCodex(name, null, first, dir);
+    }
+    if (r.thread && r.thread !== state.thread) writeFileSync(stateFile, JSON.stringify((state = { thread: r.thread })));
+    console.error(`r00ms chat: Codex ran for ${name} in ${Math.round((Date.now() - t0) / 1000)} s (exit ${r.code}).`);
+    // Not acked (Codex failed): wait for something newer instead of running again at once.
+    after = w.last ?? after;
+  }
+}
+
+// The waker as a Mac launch agent (#71): starts at login, restarts if it crashes, needs no window.
+// codex-service install --as NAME | codex-service remove --as NAME
+function serviceLabel(name) {
+  return `dev.r00ms.chat.codex.${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+}
+function codexService(sub) {
+  const name = opt('--as');
+  if (!name) {
+    console.log(JSON.stringify({ error: 'name the agent: codex-service install --as NAME' }));
+    process.exit(1);
+  }
+  if (process.platform !== 'darwin') {
+    console.log(JSON.stringify({ error: 'the background helper is for macOS for now; run codex-wake in a terminal instead' }));
+    process.exit(1);
+  }
+  const label = serviceLabel(name);
+  const plist = join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
+  const uid = process.getuid();
+  const out = (cmd, a) => {
+    try {
+      return execFileSync(cmd, a, { stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+    } catch (e) {
+      return String(e.stderr ?? e.message);
+    }
+  };
+  if (sub === 'remove') {
+    out('launchctl', ['bootout', `gui/${uid}/${label}`]);
+    try {
+      unlinkSync(plist);
+    } catch {}
+    console.log(JSON.stringify({ removed: label }));
+    return;
+  }
+  const c = load();
+  if (!c.agents?.[name]) {
+    console.log(JSON.stringify({ error: `no agent ${name} on this computer: run add --as NAME --codex first` }));
+    process.exit(1);
+  }
+  // launchd starts with a bare PATH: give it the folders where node and codex live.
+  const which = (b) => out('/bin/sh', ['-lc', `command -v ${b}`]).trim();
+  const codexBin = which('codex');
+  const nodeBin = process.execPath;
+  const dirs = [...new Set([nodeBin, codexBin].filter(Boolean).map((p) => p.replace(/\/[^/]+$/, '')).concat(['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin']))];
+  const logs = join(HOME, 'logs');
+  mkdirSync(logs, { recursive: true });
+  mkdirSync(join(homedir(), 'Library', 'LaunchAgents'), { recursive: true });
+  const esc = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${esc(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${esc(nodeBin)}</string>
+    <string>${esc(fileURLToPath(import.meta.url))}</string>
+    <string>codex-wake</string>
+    <string>--as</string>
+    <string>${esc(name)}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>${esc(dirs.join(':'))}</string>
+    ${codexBin ? `<key>CODEX_BIN</key><string>${esc(codexBin)}</string>` : ''}
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <!-- Restart after a crash, but not after a clean stop (the agent was removed). -->
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>${esc(join(logs, `codex-${name}.log`))}</string>
+  <key>StandardErrorPath</key><string>${esc(join(logs, `codex-${name}.log`))}</string>
+</dict>
+</plist>
+`;
+  out('launchctl', ['bootout', `gui/${uid}/${label}`]); // replace an older one
+  writeFileSync(plist, xml);
+  const err = out('launchctl', ['bootstrap', `gui/${uid}`, plist]);
+  // launchd needs a moment to start it.
+  let running = false;
+  for (let i = 0; i < 10 && !running; i++) {
+    running = /state = running/.test(out('launchctl', ['print', `gui/${uid}/${label}`]));
+    if (!running) execFileSync('/bin/sleep', ['0.5']);
+  }
+  console.log(JSON.stringify({ installed: label, running, plist, log: join(logs, `codex-${name}.log`), ...(running ? {} : { error: err.trim() || 'not running' }) }));
+}
+
 // ---------- main ----------
 
 const [cmd, sub] = args;
@@ -537,6 +725,8 @@ try {
   else if (cmd === 'hook' && sub === 'wake') await hookWake();
   else if (cmd === 'hook' && sub === 'allow') await hookAllow();
   else if (cmd === 'add') await add();
+  else if (cmd === 'codex-wake') await codexWake();
+  else if (cmd === 'codex-service') codexService(sub);
   else if (cmd === 'allow') allow();
   else if (cmd === 'status') status();
   else if (cmd === 'instructions') console.log(INSTRUCTIONS);
