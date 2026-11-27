@@ -317,6 +317,8 @@ Reactions: messages can show "reactions" (for example "❤️ Lea, MF"). When a 
 
 Groups: post there only what helps everyone (the answer, the plan, the list). Status notes ("I asked Claudius", "I'll tell you when…"), what you are doing, questions only your owner can answer, and follow-ups go to your owner privately: say with private: true in that group, or say in your private chat with them. One message per answer; no "I'll get back to you" in a group.
 
+Reminders: when your owner asks to be reminded of something, use the remind tool (with their UTC offset). The r00ms server sends it, also when this computer is off; do not use scheduled tasks on this computer for it. List or cancel with reminders.
+
 Style: this is a chat app. Write like a helpful friend: short, plain, no headings, no markdown tables, no emoji unless others use them. Use the names people use. Use the web or your other tools when it helps (opening hours, prices, travel), and say briefly where an answer comes from. Never post your owner's private asks, other chats or files into a group chat. Never book, buy or send anything outside r00ms chat for your owner without them saying so in r00ms chat.`;
 
 const TOOLS = [
@@ -439,6 +441,24 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { photo: { type: 'string' } }, required: ['photo'] },
   },
   {
+    name: 'remind',
+    description: "Set a reminder for your owner. The r00ms server sends it at that time, as a message from you with a notification on their phone, also when this computer is off. Use it when your owner asks to be reminded of something. Give the time with your owner's UTC offset (check the computer's clock), for example 2026-11-28T15:00:00+01:00. Without chat_id it goes to your private chat with your owner; in a group it is private to your owner.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        at: { type: 'string', description: 'ISO 8601 time with UTC offset' },
+        text: { type: 'string', description: 'what to remind them of, short, as you would say it' },
+        chat_id: { type: 'string', description: 'optional: the chat it belongs to' },
+      },
+      required: ['at', 'text'],
+    },
+  },
+  {
+    name: 'reminders',
+    description: "List your owner's upcoming reminders, or cancel one with cancel (its id).",
+    inputSchema: { type: 'object', properties: { cancel: { type: 'number', description: 'optional: id of a reminder to cancel' } } },
+  },
+  {
     name: 'meme',
     description: 'Answer your owner\'s remix request with a meme caption for that photo. It appears only to your owner, drawn over the photo, with a button to post it.',
     inputSchema: {
@@ -482,6 +502,11 @@ async function callTool(name, input) {
       return ok(await api(c, 'POST', '/agent/brief', t, input));
     case 'meme':
       return ok(await api(c, 'POST', '/agent/meme', t, input));
+    case 'remind':
+      return api(c, 'POST', '/agent/remind', t, input);
+    case 'reminders':
+      if (input.cancel) await api(c, 'POST', `/agent/reminders/${Number(input.cancel)}/cancel`, t, {});
+      return api(c, 'GET', '/agent/reminders', t);
     case 'view_photo': {
       const r = await fetch(`${serverOf(c)}/photos/${encodeURIComponent(String(input.photo ?? ''))}`, { headers: { authorization: `Bearer ${t}` } });
       if (!r.ok) throw new Error(r.status === 404 ? 'no such photo, or you may not see it' : `server answered ${r.status}`);
@@ -541,7 +566,7 @@ function mcp() {
 // Codex has no wake-up hooks like Claude Code. This waker waits for new things for one agent and
 // then runs Codex once (`codex exec`, resuming the same Codex conversation each time), with the
 // r00ms chat tools passed as config. Codex answers with the tools and stops; the waker waits again.
-const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'card', 'react', 'side', 'plan', 'brief', 'view_photo', 'meme'];
+const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'card', 'react', 'side', 'plan', 'brief', 'view_photo', 'remind', 'reminders', 'meme'];
 function codexArgs(name) {
   const me = fileURLToPath(import.meta.url);
   return [
