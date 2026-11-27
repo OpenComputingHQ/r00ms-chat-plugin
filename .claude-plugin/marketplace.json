@@ -1,0 +1,13 @@
+{
+  "name": "r00ms-chat",
+  "owner": {
+    "name": "OpenComputingHQ"
+  },
+  "plugins": [
+    {
+      "name": "r00ms-chat",
+      "source": "./r00ms-chat",
+      "description": "Bring your Claude Code into r00ms chat as your own agent: it answers your asks and helps in your group chats."
+    }
+  ]
+}

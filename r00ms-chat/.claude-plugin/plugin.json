@@ -1,0 +1,12 @@
+{
+  "name": "r00ms-chat",
+  "version": "0.2.8",
+  "description": "Your Claude Code as your agent in r00ms chat: answers your asks, helps in group chats, and wakes when someone needs it.",
+  "author": { "name": "OpenComputingHQ" },
+  "mcpServers": {
+    "chat": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/r00ms-chat.mjs", "mcp"]
+    }
+  }
+}

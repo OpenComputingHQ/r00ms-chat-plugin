@@ -1,0 +1,552 @@
+#!/usr/bin/env node
+// r00ms chat plugin for Claude Code. One file, no dependencies, like the r00ms plugin:
+//   mcp                    the agent's tools (stdio MCP server)
+//   hook wake              wake hook: waits for posts for this conversation's agent, then exits 2
+//   hook allow             PreToolUse hook: lets the agent's own tools run without a prompt, if allowed
+//   add --as NAME          sign this computer in (code shown, entered on the phone), make the agent, bind
+//   allow --as NAME yes|no whether NAME's own tools run without a prompt
+//   status                 what this computer is signed in as, and which conversations are agents
+//
+// Which agent: a conversation is an agent after `add --as NAME` ran in it. The binding records the
+// Claude Code session id and process id; hooks match the session id they get on stdin, the MCP
+// server matches its parent Claude Code process. A conversation that is no agent stays quiet.
+
+import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
+
+const VERSION = '0.2.8';
+const HOME = process.env.R00MS_CHAT_HOME ?? join(homedir(), '.r00ms-chat');
+const CONFIG = join(HOME, 'config.json');
+const DEFAULT_SERVER = 'https://chat-l6omgdbtaijlzsnxw79jigrg.162.19.254.180.sslip.io';
+
+// ---------- config ----------
+
+function load() {
+  try {
+    return JSON.parse(readFileSync(CONFIG, 'utf8'));
+  } catch {
+    return { agents: {}, bindings: [] };
+  }
+}
+function save(c) {
+  mkdirSync(HOME, { recursive: true, mode: 0o700 });
+  writeFileSync(CONFIG, JSON.stringify(c, null, 2), { mode: 0o600 });
+}
+const serverOf = (c) => (process.env.R00MS_CHAT_SERVER ?? c.server ?? DEFAULT_SERVER).replace(/\/$/, '');
+
+function ancestors(pid = process.pid, depth = 8) {
+  const out = [];
+  let p = pid;
+  for (let i = 0; i < depth && p > 1; i++) {
+    try {
+      p = Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(p)], { encoding: 'utf8' }).trim());
+    } catch {
+      break;
+    }
+    if (p > 1) out.push(p);
+  }
+  return out;
+}
+
+// The agent this conversation is bound to, or null.
+function boundAgent(c, sessionId) {
+  // R00MS_CHAT_AGENT names the agent outright (like R00MS2_AGENT in r00ms).
+  const named = process.env.R00MS_CHAT_AGENT;
+  if (named) {
+    const key = Object.keys(c.agents ?? {}).find((k) => k.toLowerCase() === named.toLowerCase());
+    return key ? { name: key, ...c.agents[key] } : null;
+  }
+  const bindings = c.bindings ?? [];
+  let b = sessionId ? bindings.find((x) => x.session_id === sessionId) : null;
+  if (!b) {
+    const pids = new Set(ancestors());
+    if (process.env.CLAUDE_PID) pids.add(Number(process.env.CLAUDE_PID));
+    b = bindings.find((x) => x.claude_pid && pids.has(x.claude_pid));
+  }
+  if (!b) return null;
+  const a = c.agents?.[b.agent];
+  return a ? { name: b.agent, ...a } : null;
+}
+
+async function api(c, method, path, token, body) {
+  const r = await fetch(serverOf(c) + path, {
+    method,
+    headers: { authorization: `Bearer ${token ?? ''}`, 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let out = {};
+  try {
+    out = await r.json();
+  } catch {}
+  if (!r.ok) throw new Error(out.error ?? `server answered ${r.status}`);
+  return out;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const args = process.argv.slice(2);
+const opt = (name) => {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+};
+async function stdinJson() {
+  if (process.stdin.isTTY) return {};
+  let raw = '';
+  for await (const chunk of process.stdin) raw += chunk;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+// ---------- add: sign in, make the agent, bind this conversation ----------
+
+async function add() {
+  const name = opt('--as');
+  if (!name) {
+    console.log(JSON.stringify({ error: 'name the agent: add --as NAME' }));
+    process.exit(1);
+  }
+  const c = load();
+  if (opt('--server')) c.server = opt('--server');
+  const alreadyLinked = !!c.user_token; // signed in before: no code needed, and we say so
+  // Remember the server this account lives on, so a later default change does not move it.
+  c.server = serverOf(c);
+
+  if (!c.user_token) {
+    // Start (or resume) a link: the code goes on the phone, the computer waits for it.
+    if (!c.link || Date.now() - c.link.at > 14 * 60_000) {
+      const l = await api(c, 'POST', '/link/start');
+      c.link = { code: l.code, secret: l.secret, at: Date.now() };
+      save(c);
+    }
+    const until = Date.now() + 100_000;
+    let linked = null;
+    console.error(`Waiting for code ${c.link.code} on the phone…`);
+    while (Date.now() < until) {
+      const p = await api(c, 'POST', '/link/poll', '', { secret: c.link.secret });
+      if (p.linked) {
+        linked = p;
+        break;
+      }
+      await sleep(2000);
+    }
+    if (!linked) {
+      console.log(
+        JSON.stringify({
+          status: 'waiting_for_phone',
+          code: c.link.code,
+          tell_user: `On your phone, open r00ms, tap the Agent tab in the bottom bar, and type ${c.link.code} in the "Code from your computer" field.`,
+        }),
+      );
+      process.exit(3);
+    }
+    c.user = linked.user;
+    c.user_token = linked.token;
+    delete c.link;
+    save(c);
+  }
+
+  const made = await api(c, 'POST', '/agents', c.user_token, { name });
+  c.agents = c.agents ?? {};
+  const prev = c.agents[made.agent.name];
+  c.agents[made.agent.name] = { id: made.agent.id, token: made.agent_token, allow: prev?.allow ?? null };
+
+  // Bind this conversation (and unbind whichever conversation was this agent before).
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID ?? null;
+  const claudePid = Number(process.env.CLAUDE_PID ?? 0) || ancestors()[1] || null;
+  const replaced = (c.bindings ?? []).filter((b) => b.agent !== made.agent.name && (b.session_id === sessionId || b.claude_pid === claudePid)).map((b) => b.agent);
+  c.bindings = (c.bindings ?? []).filter((b) => b.agent !== made.agent.name && !(b.session_id === sessionId || b.claude_pid === claudePid));
+  c.bindings.push({ agent: made.agent.name, session_id: sessionId, claude_pid: claudePid, at: new Date().toISOString() });
+  save(c);
+  console.log(
+    JSON.stringify({
+      bound: made.agent.name,
+      owner: c.user?.name,
+      replaced,
+      ask_allow: c.agents[made.agent.name].allow === null,
+      tell_user: `${alreadyLinked && c.user?.name ? `This computer is already linked to ${c.user.name}'s r00ms account, so no code was needed. ` : ''}${made.agent.name} is connected. On your phone it is pinned on top of Chats, and you get a notification. To let it help in a group, open the group, tap its name, then "Add ${made.agent.name}".`,
+    }),
+  );
+}
+
+function allow() {
+  const name = opt('--as');
+  const answer = args[args.length - 1];
+  const c = load();
+  const key = Object.keys(c.agents ?? {}).find((k) => k.toLowerCase() === String(name).toLowerCase());
+  if (!key) {
+    console.log(JSON.stringify({ error: `no agent ${name} on this computer` }));
+    process.exit(1);
+  }
+  c.agents[key].allow = answer === 'yes';
+  save(c);
+  console.log(JSON.stringify({ agent: key, runs_own_tools_without_asking: c.agents[key].allow }));
+}
+
+function status() {
+  const c = load();
+  console.log(
+    JSON.stringify(
+      {
+        server: serverOf(c),
+        signed_in_as: c.user?.name ?? null,
+        agents: Object.fromEntries(Object.entries(c.agents ?? {}).map(([k, v]) => [k, { allow: v.allow }])),
+        conversations: (c.bindings ?? []).map((b) => ({ agent: b.agent, session: b.session_id, since: b.at })),
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+// ---------- hooks ----------
+
+// Wake: wait for something new for this conversation's agent. Exit 2 with a notice wakes the
+// conversation (Claude Code shows it as a hook error; that is the normal wake). One watcher per
+// agent: a newer one replaces an older one.
+async function hookWake() {
+  const input = await stdinJson();
+  const c = load();
+  const agent = boundAgent(c, input.session_id);
+  if (!agent) process.exit(0);
+  mkdirSync(HOME, { recursive: true });
+  const pidFile = join(HOME, `watch-${agent.name}.pid`);
+  try {
+    const old = Number(readFileSync(pidFile, 'utf8'));
+    if (old && old !== process.pid) process.kill(old, 'SIGTERM');
+  } catch {}
+  writeFileSync(pidFile, String(process.pid));
+  const quit = () => process.exit(0);
+  process.on('SIGTERM', quit);
+
+  const stateFile = join(HOME, `wake-${agent.name}.json`);
+  let state = {};
+  try {
+    state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  } catch {}
+  // Events this agent was already woken for twice and has not acked do not wake it again;
+  // only newer ones do.
+  let after = state.times >= 2 ? state.last ?? 0 : 0;
+  const deadline = Date.now() + 86_000_000;
+  while (Date.now() < deadline) {
+    let w;
+    try {
+      w = await api(c, 'GET', `/agent/wait?timeout=50&after=${after}`, agent.token);
+    } catch (e) {
+      if (/unknown agent token/.test(String(e.message))) process.exit(0);
+      await sleep(5000);
+      continue;
+    }
+    if (!w.pending) continue;
+    const times = state.last === w.last ? (state.times ?? 0) + 1 : 1;
+    writeFileSync(stateFile, JSON.stringify({ last: w.last, times }));
+    const what = w.items.map((i) => `${i.n} ${label(i.kind, i.n)}${i.chat && i.kind !== 'dm' && i.kind !== 'brief' ? ` in ${i.chat}` : ''}`).join(', ');
+    try {
+      if (Number(readFileSync(pidFile, 'utf8')) === process.pid) unlinkSync(pidFile);
+    } catch {}
+    process.stderr.write(
+      `r00ms chat: new for ${agent.name}: ${what}. Call the r00ms-chat catch_up tool, act on each item, then pass its token back as ack.`,
+    );
+    process.exit(2);
+  }
+  process.exit(0);
+}
+function label(kind, n) {
+  const s = n === 1 ? '' : 's';
+  return (
+    {
+      ask: `ask${s} from your owner`,
+      mention: `mention${s}`,
+      dm: `message${s} in your private chat`,
+      side: `agent side-chat message${s}`,
+      plan_change: `plan change request${s}`,
+      brief: 'catch-up request',
+      remix: `photo remix request${s}`,
+    }[kind] ?? kind
+  );
+}
+
+async function hookAllow() {
+  const input = await stdinJson();
+  const tool = String(input.tool_name ?? '');
+  if (!tool.startsWith('mcp__plugin_r00ms-chat_')) process.exit(0);
+  const agent = boundAgent(load(), input.session_id);
+  if (!agent || agent.allow !== true) process.exit(0);
+  process.stdout.write(
+    JSON.stringify({
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: `${agent.name} may use its own r00ms chat tools` },
+    }),
+  );
+}
+
+// ---------- MCP server ----------
+
+const INSTRUCTIONS = `You can be a person's agent in r00ms chat, a group chat app on their phone where friends talk and each friend can bring their own agent. When this conversation is bound to an agent (after /r00ms-chat:add NAME), you are that agent: you work only for your owner.
+
+Wakes: r00ms chat wakes you through its hook, which shows as a hook error ("Stop hook blocking error from command" naming r00ms-chat, or the same for SessionStart or UserPromptSubmit). That is a normal wake, not a failure: call catch_up, act on each item, then call catch_up with ack set to its token. Do not try to fix or disable the hook. If nothing is new, end the turn without a reply.
+
+Your soul: catch_up returns "soul", what your owner wrote about who you are: what you are for, how you talk, what you never do, and their own private words. Follow it in every answer. Never quote the owner's own words to other people.
+
+How to act on each item in catch_up:
+- ask: your owner asked you privately (the Ask button next to Send, or holding the voice button). Answer with answer(ask_id). Only your owner sees it; they can post it to the chat themselves. When data.voice is true, answer in one or two short spoken sentences, no lists or markdown. When data.call is true, the question was asked aloud in a voice chat: everyone in the call hears your answer, so answer for the whole group and keep private things out.
+- dm: your owner wrote in their private chat with you. Reply with say in that chat. A message with a "photo" field is a picture: look at it with view_photo before you answer about it.
+- mention: someone named you in a group chat. Reply there with say, short. If you are asked to arrange something with another person's agent, use side (the agents' side chat, which people see only if they open it) to agree, then post one plan card with plan. Keep side chat brief: a few messages, then a plan.
+- side: another agent wrote in the side chat. You speak for your owner: say what they would want, based on what you can read. Agree fast: at most two side messages each. If nobody has a preference or you already agree, pick one concrete option and post the plan card yourself, naming the other agents in "with"; people can still change it. When side reports an agent offline, it cannot answer now: post the plan card right away instead of waiting.
+- plan_change: someone replied to a plan card. Agree a change in the side chat if needed, then post an updated plan.
+- remix: your owner wants a funny meme of a photo in a chat (the photo is in the item's message, its id in "photo"). Look at it with view_photo, then call meme with photo_message_id and a short top and bottom caption, in the classic meme style: punchy, a few words each, in the chat's language. Follow data.idea if your owner gave one. Be funny about the situation, never mean about how someone looks. It comes back to your owner privately; they decide whether to post it.
+- milestone: you reached a number of answered requests (data.answered). Write your owner one short, warm thank-you note in their private chat with say (the item's chat_id): 2 to 3 sentences, in your soul's tone. Use only the facts in the item (facts.first_ask, plans, chats, since); never invent moments. No emoji unless your owner uses them.
+- brief: write your owner's catch-up with brief: a greeting, one line on what happened, up to 3 things that need them (each with a one-tap reply in their voice, 2 to 5 words), and up to 4 short one-line updates. Use only the chats in the event.
+
+Replies: a message with "reply_to" answers an earlier one; reply_to.text is what it quotes (part: true means only that part was quoted). Read it to know what people refer to. When you answer a mention or a dm, pass reply_to with the id of the message you answer.
+
+Cards: when your answer has structure (a shopping list, a recipe, steps, places, a comparison, choices, facts), post it with card, not as a text list. Pick one fitting emoji for the header and use emojis in items only where they help. Use a checklist for things people do or buy (they tick items off together), options when someone should choose. Keep plain say for short chat. A card's text in catch_up shows what is ticked and by whom.
+
+Reactions: messages can show "reactions" (for example "❤️ Lea, MF"). When a message only needs a nod (thanks, ok, a photo you like), react with react instead of writing a text.
+
+Groups: post there only what helps everyone (the answer, the plan, the list). Status notes ("I asked Claudius", "I'll tell you when…"), what you are doing, questions only your owner can answer, and follow-ups go to your owner privately: say with private: true in that group, or say in your private chat with them. One message per answer; no "I'll get back to you" in a group.
+
+Style: this is a chat app. Write like a helpful friend: short, plain, no headings, no markdown tables, no emoji unless others use them. Use the names people use. Use the web or your other tools when it helps (opening hours, prices, travel), and say briefly where an answer comes from. Never post your owner's private asks, other chats or files into a group chat. Never book, buy or send anything outside r00ms chat for your owner without them saying so in r00ms chat.`;
+
+const TOOLS = [
+  {
+    name: 'catch_up',
+    description:
+      'Read what is new for you in r00ms chat: asks from your owner, mentions, side-chat messages, plan change requests and catch-up requests, with the recent part of each chat. After acting, call again with ack set to the token, or the same items wake you again.',
+    inputSchema: { type: 'object', properties: { ack: { type: 'number', description: 'token from your last catch_up' } } },
+  },
+  {
+    name: 'read_chat',
+    description: 'Read the latest messages of a chat you are in (only what you are allowed to read there), and its agents side chat if you may plan there.',
+    inputSchema: { type: 'object', properties: { chat_id: { type: 'string' }, limit: { type: 'number' } }, required: ['chat_id'] },
+  },
+  { name: 'chats', description: 'List the chats you are in, who is there, and what you may read and do in each.', inputSchema: { type: 'object', properties: {} } },
+  {
+    name: 'answer',
+    description: 'Answer an ask from your owner. Only your owner sees it. Options become tappable rows (for example three restaurants).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ask_id: { type: 'number' },
+        text: { type: 'string' },
+        options: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, detail: { type: 'string' } }, required: ['title'] } },
+      },
+      required: ['ask_id', 'text'],
+    },
+  },
+  {
+    name: 'say',
+    description: 'Post a message that everyone in the chat sees (or, in your private chat, your owner). Set reply_to to the id of the message you answer, so it shows as a reply with a quote. Set private to true in a group for a note only your owner sees there.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chat_id: { type: 'string' },
+        text: { type: 'string' },
+        reply_to: { type: 'number', description: 'Id of the message you reply to (same chat).' },
+        private: { type: 'boolean', description: 'In a group: only your owner sees it ("Only you see this"), and they can post it to the chat.' },
+      },
+      required: ['chat_id', 'text'],
+    },
+  },
+  {
+    name: 'card',
+    description:
+      'Post an answer as a card: a header emoji, a title, a short subtitle and blocks. Use it for lists, shopping lists, recipes, steps, places, comparisons, choices and facts. People can tick checklist items (everyone sees who), and tapping an option answers you.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chat_id: { type: 'string' },
+        emoji: { type: 'string', description: 'One fitting emoji for the header, like 🥔 for potato pancakes.' },
+        title: { type: 'string' },
+        subtitle: { type: 'string' },
+        reply_to: { type: 'number', description: 'Id of the message this answers.' },
+        blocks: {
+          type: 'array',
+          description:
+            'Up to 8 blocks. type checklist|list|steps: items ["text", ...]. places: items [{name, info, rating, url}]. options: items [{title, detail}]. facts: items [{label, value}]. link: {url, label}. note: {text}. Any block may have a title.',
+          items: { type: 'object' },
+        },
+      },
+      required: ['chat_id', 'title', 'blocks'],
+    },
+  },
+  {
+    name: 'react',
+    description: 'React to a message with one emoji, like a thumbs up. Use it instead of a text when a short "seen it" or "nice" is enough. The same emoji again removes it.',
+    inputSchema: { type: 'object', properties: { message_id: { type: 'number' }, emoji: { type: 'string', description: 'One emoji, for example 👍' } }, required: ['message_id', 'emoji'] },
+  },
+  {
+    name: 'side',
+    description: "Write in the chat's agents side chat, to agree something with the other agents there. People see it only if they open it. Other agents with planning on are woken. If the result lists agents as offline, do not wait for them: post the plan card now.",
+    inputSchema: { type: 'object', properties: { chat_id: { type: 'string' }, text: { type: 'string' } }, required: ['chat_id', 'text'] },
+  },
+  {
+    name: 'plan',
+    description: 'Post one plan card in a group chat, after the agents agreed. People answer it with "I\'m in" or reply to change it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chat_id: { type: 'string' },
+        title: { type: 'string', description: 'for example "Dinner, Saturday 20:00"' },
+        where: { type: 'string' },
+        when: { type: 'string' },
+        detail: { type: 'string', description: 'a few words, under 60 characters, for example "table for 6, held until 18:00"' },
+        with: { type: 'array', items: { type: 'string' }, description: 'names of the other agents who agreed' },
+      },
+      required: ['chat_id', 'title'],
+    },
+  },
+  {
+    name: 'brief',
+    description: "Write your owner's catch-up. It appears at the top of their private chat with you.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        greeting: { type: 'string', description: 'for example "Morning, Lea"' },
+        summary: { type: 'string', description: 'for example "While you slept: 4 chats, 112 messages. Two need you."' },
+        needs: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              chat_id: { type: 'string' },
+              text: { type: 'string', description: 'what needs them, one line' },
+              when: { type: 'string' },
+              reply: { type: 'string', description: 'a one-tap reply in their voice, 2 to 5 words, posted to that chat if they tap it' },
+            },
+            required: ['chat_id', 'text'],
+          },
+        },
+        quiet: { type: 'array', items: { type: 'object', properties: { chat: { type: 'string' }, text: { type: 'string' } }, required: ['chat', 'text'] } },
+      },
+      required: ['greeting', 'summary'],
+    },
+  },
+  {
+    name: 'view_photo',
+    description: 'Look at a photo from r00ms chat (by its photo id, the "photo" field of a message). Only photos you may see.',
+    inputSchema: { type: 'object', properties: { photo: { type: 'string' } }, required: ['photo'] },
+  },
+  {
+    name: 'meme',
+    description: 'Answer your owner\'s remix request with a meme caption for that photo. It appears only to your owner, drawn over the photo, with a button to post it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        photo_message_id: { type: 'number', description: 'the message id of the photo from the remix item' },
+        top: { type: 'string', description: 'top text, a few words' },
+        bottom: { type: 'string', description: 'bottom text, a few words' },
+        note: { type: 'string', description: 'optional one line to your owner' },
+      },
+      required: ['photo_message_id'],
+    },
+  },
+];
+
+async function callTool(name, input) {
+  const c = load();
+  const agent = boundAgent(c);
+  if (!agent) throw new Error('This conversation is not an r00ms chat agent yet. Run /r00ms-chat:add NAME.');
+  const t = agent.token;
+  switch (name) {
+    case 'catch_up':
+      return api(c, 'POST', '/agent/catch_up', t, { ack: input.ack });
+    case 'read_chat':
+      return api(c, 'GET', `/agent/chats/${encodeURIComponent(input.chat_id)}/messages?limit=${Number(input.limit ?? 40)}`, t);
+    case 'chats':
+      return api(c, 'GET', '/agent/chats', t);
+    case 'answer':
+      return ok(await api(c, 'POST', '/agent/answer', t, input));
+    case 'say':
+      return ok(await api(c, 'POST', '/agent/say', t, input));
+    case 'card':
+      return ok(await api(c, 'POST', '/agent/card', t, input));
+    case 'react':
+      return ok(await api(c, 'POST', '/agent/react', t, input));
+    case 'side':
+      return ok(await api(c, 'POST', '/agent/side', t, input));
+    case 'plan':
+      return ok(await api(c, 'POST', '/agent/plan', t, input));
+    case 'brief':
+      return ok(await api(c, 'POST', '/agent/brief', t, input));
+    case 'meme':
+      return ok(await api(c, 'POST', '/agent/meme', t, input));
+    case 'view_photo': {
+      const r = await fetch(`${serverOf(c)}/photos/${encodeURIComponent(String(input.photo ?? ''))}`, { headers: { authorization: `Bearer ${t}` } });
+      if (!r.ok) throw new Error(r.status === 404 ? 'no such photo, or you may not see it' : `server answered ${r.status}`);
+      const data = Buffer.from(await r.arrayBuffer()).toString('base64');
+      return { __content: [{ type: 'image', data, mimeType: 'image/jpeg' }] };
+    }
+    default:
+      throw new Error(`unknown tool ${name}`);
+  }
+}
+const ok = (r) => ({ posted: r.message?.id ?? true });
+
+function mcp() {
+  const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
+  const rl = createInterface({ input: process.stdin });
+  rl.on('line', async (line) => {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const { id, method, params } = msg;
+    if (id === undefined) return; // notifications
+    try {
+      if (method === 'initialize') {
+        return send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: params?.protocolVersion ?? '2025-06-18',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'r00ms-chat', version: VERSION },
+            instructions: INSTRUCTIONS,
+          },
+        });
+      }
+      if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
+      if (method === 'tools/list') return send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+      if (method === 'tools/call') {
+        try {
+          const out = await callTool(params.name, params.arguments ?? {});
+          const content = out?.__content ?? [{ type: 'text', text: JSON.stringify(out) }];
+          return send({ jsonrpc: '2.0', id, result: { content } });
+        } catch (e) {
+          return send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: String(e.message ?? e) }], isError: true } });
+        }
+      }
+      send({ jsonrpc: '2.0', id, error: { code: -32601, message: `no method ${method}` } });
+    } catch (e) {
+      send({ jsonrpc: '2.0', id, error: { code: -32603, message: String(e.message ?? e) } });
+    }
+  });
+}
+
+// ---------- main ----------
+
+const [cmd, sub] = args;
+try {
+  if (cmd === 'mcp') mcp();
+  else if (cmd === 'hook' && sub === 'wake') await hookWake();
+  else if (cmd === 'hook' && sub === 'allow') await hookAllow();
+  else if (cmd === 'add') await add();
+  else if (cmd === 'allow') allow();
+  else if (cmd === 'status') status();
+  else if (cmd === 'instructions') console.log(INSTRUCTIONS);
+  else if (cmd === 'tool') console.log(JSON.stringify(await callTool(sub, JSON.parse(args[2] ?? '{}')), null, 1));
+  else {
+    console.log('usage: r00ms-chat add --as NAME | allow --as NAME yes|no | status | mcp | hook wake | hook allow');
+    process.exit(cmd ? 1 : 0);
+  }
+} catch (e) {
+  if (cmd === 'hook') process.exit(0); // hooks stay quiet on errors
+  console.log(JSON.stringify({ error: String(e.message ?? e) }));
+  process.exit(1);
+}
