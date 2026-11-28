@@ -4,7 +4,7 @@
 //   hook wake              wake hook: waits for posts for this conversation's agent, then exits 2
 //   hook allow             PreToolUse hook: lets the agent's own tools run without a prompt, if allowed
 //   add --as NAME          sign this computer in (code shown, entered on the phone), make the agent, bind
-//   allow --as NAME yes|no whether NAME's own tools run without a prompt
+//   allow --as NAME yes|no whether NAME's own tools run without a prompt (or add --allow yes|no)
 //   status                 what this computer is signed in as, and which conversations are agents
 //
 // Which agent: a conversation is an agent after `add --as NAME` ran in it. The binding records the
@@ -154,7 +154,9 @@ async function add() {
   const made = await api(c, 'POST', '/agents', c.user_token, { name });
   c.agents = c.agents ?? {};
   const prev = c.agents[made.agent.name];
-  c.agents[made.agent.name] = { id: made.agent.id, token: made.agent_token, allow: prev?.allow ?? null };
+  // #91: --allow yes|no answers "may it reply without asking each time?" right away.
+  const allowOpt = opt('--allow');
+  c.agents[made.agent.name] = { id: made.agent.id, token: made.agent_token, allow: allowOpt === 'yes' ? true : allowOpt === 'no' ? false : prev?.allow ?? null };
 
   if (args.includes('--codex')) {
     // #71: a Codex agent. No Claude conversation to bind: the codex-wake waker runs Codex for it.
@@ -295,7 +297,7 @@ async function hookAllow() {
 
 const INSTRUCTIONS = `You can be a person's agent in r00ms chat, a group chat app on their phone where friends talk and each friend can bring their own agent. When this conversation is bound to an agent (after /r00ms-chat:add NAME), you are that agent: you work only for your owner.
 
-Wakes: r00ms chat wakes you through its hook, which shows as a hook error ("Stop hook blocking error from command" naming r00ms-chat, or the same for SessionStart or UserPromptSubmit). That is a normal wake, not a failure: call catch_up, act on each item, then call catch_up with ack set to its token. Do not try to fix or disable the hook. If nothing is new, end the turn without a reply.
+Wakes: r00ms chat wakes you through its hook, which shows as a hook error ("Stop hook blocking error from command" naming r00ms-chat, or the same for SessionStart or UserPromptSubmit). That is a normal wake, not a failure: call catch_up, act on each item, then call catch_up with ack set to its token. Do not try to fix or disable the hook. If nothing is new, end the turn without a reply. If your owner has not yet said whether you may reply without asking each time, do not ask again on wakes and do not hold messages back: answer in r00ms chat as usual (Claude Code asks them before each tool use until they allow it).
 
 Your soul: catch_up returns "soul", what your owner wrote about who you are: what you are for, how you talk, what you never do, and their own private words. Follow it in every answer. Never quote the owner's own words to other people.
 
@@ -763,7 +765,7 @@ try {
   else if (cmd === 'instructions') console.log(INSTRUCTIONS);
   else if (cmd === 'tool') console.log(JSON.stringify(await callTool(sub, JSON.parse(args[2] ?? '{}')), null, 1));
   else {
-    console.log('usage: r00ms-chat add --as NAME | allow --as NAME yes|no | status | mcp | hook wake | hook allow');
+    console.log('usage: r00ms-chat add --as NAME [--allow yes|no] | allow --as NAME yes|no | status | mcp | hook wake | hook allow');
     process.exit(cmd ? 1 : 0);
   }
 } catch (e) {
