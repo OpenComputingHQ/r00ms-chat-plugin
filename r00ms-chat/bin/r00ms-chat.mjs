@@ -5,6 +5,8 @@
 //   hook allow             PreToolUse hook: lets the agent's own tools run without a prompt, if allowed
 //   add --as NAME          sign this computer in (code shown, entered on the phone), make the agent, bind
 //   allow --as NAME yes|no whether NAME's own tools run without a prompt (or add --allow yes|no)
+//   codex-wake / grok-wake --as NAME     run Codex or Grok Build for NAME each time something is new
+//   codex-service / grok-service install|remove --as NAME   the same as a Mac launch agent
 //   status                 what this computer is signed in as, and which conversations are agents
 //
 // Which agent: a conversation is an agent after `add --as NAME` ran in it. The binding records the
@@ -17,6 +19,7 @@ import { join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
+import { randomUUID } from 'node:crypto';
 
 const VERSION = '0.2.8';
 const HOME = process.env.R00MS_CHAT_HOME ?? join(homedir(), '.r00ms-chat');
@@ -158,11 +161,12 @@ async function add() {
   const allowOpt = opt('--allow');
   c.agents[made.agent.name] = { id: made.agent.id, token: made.agent_token, allow: allowOpt === 'yes' ? true : allowOpt === 'no' ? false : prev?.allow ?? null };
 
-  if (args.includes('--codex')) {
-    // #71: a Codex agent. No Claude conversation to bind: the codex-wake waker runs Codex for it.
-    c.agents[made.agent.name].runner = 'codex';
+  const runner = args.includes('--codex') ? 'codex' : args.includes('--grok') ? 'grok' : null;
+  if (runner) {
+    // #71 Codex, #112 Grok Build: no Claude conversation to bind. The waker runs the AI for it.
+    c.agents[made.agent.name].runner = runner;
     save(c);
-    console.log(JSON.stringify({ bound: made.agent.name, owner: c.user?.name, runner: 'codex', next: `node ${fileURLToPath(import.meta.url)} codex-wake --as ${made.agent.name}` }));
+    console.log(JSON.stringify({ bound: made.agent.name, owner: c.user?.name, runner, next: `node ${fileURLToPath(import.meta.url)} ${runner}-service install --as ${made.agent.name}` }));
     return;
   }
   // Bind this conversation (and unbind whichever conversation was this agent before).
@@ -608,31 +612,83 @@ function runCodex(name, thread, prompt, dir) {
     p.on('close', (code) => resolve({ code, thread: id }));
   });
 }
-async function codexWake() {
+// ---------- Grok Build (#112) ----------
+// Like Codex: Grok Build has no wake-up hooks, so the same waker runs `grok -p` once per wake, in
+// the agent's own folder. That folder's .grok/config.toml gives Grok the r00ms chat tools. The run
+// may use only those tools (dontAsk denies all others), so nobody needs to answer a prompt.
+function grokConfig(name, dir) {
+  const me = fileURLToPath(import.meta.url);
+  const q = (v) => JSON.stringify(String(v));
+  mkdirSync(join(dir, '.grok'), { recursive: true });
+  writeFileSync(
+    join(dir, '.grok', 'config.toml'),
+    [
+      '# Written by r00ms chat (grok-wake). It is written again on each start.',
+      '[mcp_servers.r00ms-chat]',
+      `command = ${q(process.execPath)}`,
+      `args = [${q(me)}, "mcp"]`,
+      `env = { R00MS_CHAT_AGENT = ${q(name)} }`,
+      '',
+    ].join('\n'),
+  );
+}
+function grokArgs() {
+  const allow = process.env.R00MS_CHAT_GROK_ALLOW ?? 'MCPTool(r00ms-chat__*)';
+  return ['--output-format', 'json', '--no-auto-update', '--permission-mode', 'dontAsk', '--allow', allow];
+}
+function runGrok(name, session, prompt, dir) {
+  return new Promise((resolve) => {
+    const id = session ?? randomUUID();
+    const argv = ['-p', prompt, '--cwd', dir, ...(session ? ['--resume', session] : ['--session-id', id]), ...grokArgs()];
+    const p = spawn(process.env.GROK_BIN ?? 'grok', argv, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => process.env.R00MS_CHAT_DEBUG && process.stderr.write(d));
+    p.on('error', (e) => {
+      console.error(`r00ms chat: could not start grok (${e.message}). Install it: npm i -g @xai-official/grok`);
+      resolve({ code: 127, thread: session });
+    });
+    p.on('close', (code) => {
+      let thread = id;
+      try {
+        thread = JSON.parse(out.trim().split('\n').pop()).sessionId ?? id;
+      } catch {}
+      if (process.env.R00MS_CHAT_DEBUG) console.error('grok', out.slice(-600));
+      resolve({ code, thread });
+    });
+  });
+}
+const RUNNERS = {
+  codex: { label: 'Codex', bin: 'codex', env: 'CODEX_BIN', run: runCodex },
+  grok: { label: 'Grok Build', bin: 'grok', env: 'GROK_BIN', run: runGrok, setup: grokConfig },
+};
+async function agentWake(kind) {
+  const R = RUNNERS[kind];
   const name = opt('--as');
   const c = load();
   const agent = name && c.agents?.[name] ? { name, ...c.agents[name] } : null;
   if (!agent) {
-    console.log(JSON.stringify({ error: `no agent ${name ?? ''} on this computer: run add --as NAME --codex first` }));
+    console.log(JSON.stringify({ error: `no agent ${name ?? ''} on this computer: run add --as NAME --${kind} first` }));
     process.exit(1);
   }
-  const dir = join(HOME, `codex-${name}`);
+  const dir = join(HOME, `${kind}-${name}`);
   mkdirSync(dir, { recursive: true });
-  const pidFile = join(HOME, `codex-wake-${name}.pid`);
+  R.setup?.(name, dir);
+  const pidFile = join(HOME, `${kind}-wake-${name}.pid`);
   try {
     const old = Number(readFileSync(pidFile, 'utf8'));
     if (old && old !== process.pid) process.kill(old, 'SIGTERM');
   } catch {}
   writeFileSync(pidFile, String(process.pid));
   process.on('SIGTERM', () => process.exit(0));
-  const stateFile = join(HOME, `codex-${name}.json`);
+  const stateFile = join(HOME, `${kind}-${name}.json`);
   let state = {};
   try {
     state = JSON.parse(readFileSync(stateFile, 'utf8'));
   } catch {}
-  const first = `You are ${name}, an agent in r00ms chat, run by Codex on your owner's computer.\n\n${INSTRUCTIONS}\n\nNow: call the r00ms-chat catch_up tool, act on each item (answer, say, card ...), then call catch_up with ack set to its token. Reply with one short line of what you did.`;
+  const first = `You are ${name}, an agent in r00ms chat, run by ${R.label} on your owner's computer.\n\n${INSTRUCTIONS}\n\nNow: call the r00ms-chat catch_up tool, act on each item (answer, say, card ...), then call catch_up with ack set to its token. Reply with one short line of what you did.`;
   const again = `New things in r00ms chat for ${name}. Call catch_up, act on each item, then ack its token. Reply with one short line of what you did.`;
-  console.error(`r00ms chat: ${name} waits for messages (Codex).`);
+  console.error(`r00ms chat: ${name} waits for messages (${R.label}).`);
   let after = 0;
   for (;;) {
     let w;
@@ -645,35 +701,36 @@ async function codexWake() {
     }
     if (!w.pending) continue;
     const t0 = Date.now();
-    let r = await runCodex(name, state.thread, state.thread ? again : first, dir);
+    let r = await R.run(name, state.thread, state.thread ? again : first, dir);
     if (r.code !== 0 && state.thread) {
-      // The saved Codex conversation could not be resumed: start a fresh one.
+      // The saved conversation could not be resumed: start a fresh one.
       state = {};
-      r = await runCodex(name, null, first, dir);
+      r = await R.run(name, null, first, dir);
     }
     if (r.thread && r.thread !== state.thread) writeFileSync(stateFile, JSON.stringify((state = { thread: r.thread })));
-    console.error(`r00ms chat: Codex ran for ${name} in ${Math.round((Date.now() - t0) / 1000)} s (exit ${r.code}).`);
-    // Not acked (Codex failed): wait for something newer instead of running again at once.
+    console.error(`r00ms chat: ${R.label} ran for ${name} in ${Math.round((Date.now() - t0) / 1000)} s (exit ${r.code}).`);
+    // Not acked (the run failed): wait for something newer instead of running again at once.
     after = w.last ?? after;
   }
 }
 
 // The waker as a Mac launch agent (#71): starts at login, restarts if it crashes, needs no window.
 // codex-service install --as NAME | codex-service remove --as NAME
-function serviceLabel(name) {
-  return `dev.r00ms.chat.codex.${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+function serviceLabel(kind, name) {
+  return `dev.r00ms.chat.${kind}.${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
 }
-function codexService(sub) {
+function agentService(kind, sub) {
+  const R = RUNNERS[kind];
   const name = opt('--as');
   if (!name) {
-    console.log(JSON.stringify({ error: 'name the agent: codex-service install --as NAME' }));
+    console.log(JSON.stringify({ error: 'name the agent: ${kind}-service install --as NAME' }));
     process.exit(1);
   }
   if (process.platform !== 'darwin') {
-    console.log(JSON.stringify({ error: 'the background helper is for macOS for now; run codex-wake in a terminal instead' }));
+    console.log(JSON.stringify({ error: 'the background helper is for macOS for now; run ${kind}-wake in a terminal instead' }));
     process.exit(1);
   }
-  const label = serviceLabel(name);
+  const label = serviceLabel(kind, name);
   const plist = join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
   const uid = process.getuid();
   const out = (cmd, a) => {
@@ -693,14 +750,14 @@ function codexService(sub) {
   }
   const c = load();
   if (!c.agents?.[name]) {
-    console.log(JSON.stringify({ error: `no agent ${name} on this computer: run add --as NAME --codex first` }));
+    console.log(JSON.stringify({ error: `no agent ${name} on this computer: run add --as NAME --${kind} first` }));
     process.exit(1);
   }
-  // launchd starts with a bare PATH: give it the folders where node and codex live.
+  // launchd starts with a bare PATH: give it the folders where node and the AI's command live.
   const which = (b) => out('/bin/sh', ['-lc', `command -v ${b}`]).trim();
-  const codexBin = which('codex');
+  const aiBin = which(R.bin);
   const nodeBin = process.execPath;
-  const dirs = [...new Set([nodeBin, codexBin].filter(Boolean).map((p) => p.replace(/\/[^/]+$/, '')).concat(['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin']))];
+  const dirs = [...new Set([nodeBin, aiBin].filter(Boolean).map((p) => p.replace(/\/[^/]+$/, '')).concat(['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin']))];
   const logs = join(HOME, 'logs');
   mkdirSync(logs, { recursive: true });
   mkdirSync(join(homedir(), 'Library', 'LaunchAgents'), { recursive: true });
@@ -714,21 +771,21 @@ function codexService(sub) {
   <array>
     <string>${esc(nodeBin)}</string>
     <string>${esc(fileURLToPath(import.meta.url))}</string>
-    <string>codex-wake</string>
+    <string>${kind}-wake</string>
     <string>--as</string>
     <string>${esc(name)}</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>${esc(dirs.join(':'))}</string>
-    ${codexBin ? `<key>CODEX_BIN</key><string>${esc(codexBin)}</string>` : ''}
+    ${aiBin ? `<key>${R.env}</key><string>${esc(aiBin)}</string>` : ''}
   </dict>
   <key>RunAtLoad</key><true/>
   <!-- Restart after a crash, but not after a clean stop (the agent was removed). -->
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardOutPath</key><string>${esc(join(logs, `codex-${name}.log`))}</string>
-  <key>StandardErrorPath</key><string>${esc(join(logs, `codex-${name}.log`))}</string>
+  <key>StandardOutPath</key><string>${esc(join(logs, `${kind}-${name}.log`))}</string>
+  <key>StandardErrorPath</key><string>${esc(join(logs, `${kind}-${name}.log`))}</string>
 </dict>
 </plist>
 `;
@@ -747,7 +804,7 @@ function codexService(sub) {
     running = /state = running/.test(out('launchctl', ['print', `gui/${uid}/${label}`]));
     if (!running) execFileSync('/bin/sleep', ['0.5']);
   }
-  console.log(JSON.stringify({ installed: label, running, plist, log: join(logs, `codex-${name}.log`), ...(running ? {} : { error: err.trim() || 'not running' }) }));
+  console.log(JSON.stringify({ installed: label, running, plist, log: join(logs, `${kind}-${name}.log`), ...(running ? {} : { error: err.trim() || 'not running' }) }));
 }
 
 // ---------- main ----------
@@ -758,14 +815,14 @@ try {
   else if (cmd === 'hook' && sub === 'wake') await hookWake();
   else if (cmd === 'hook' && sub === 'allow') await hookAllow();
   else if (cmd === 'add') await add();
-  else if (cmd === 'codex-wake') await codexWake();
-  else if (cmd === 'codex-service') codexService(sub);
+  else if (cmd === 'codex-wake' || cmd === 'grok-wake') await agentWake(cmd.split('-')[0]);
+  else if (cmd === 'codex-service' || cmd === 'grok-service') agentService(cmd.split('-')[0], sub);
   else if (cmd === 'allow') allow();
   else if (cmd === 'status') status();
   else if (cmd === 'instructions') console.log(INSTRUCTIONS);
   else if (cmd === 'tool') console.log(JSON.stringify(await callTool(sub, JSON.parse(args[2] ?? '{}')), null, 1));
   else {
-    console.log('usage: r00ms-chat add --as NAME [--allow yes|no] | allow --as NAME yes|no | status | mcp | hook wake | hook allow');
+    console.log('usage: r00ms-chat add --as NAME [--allow yes|no] [--codex|--grok] | codex-wake|grok-wake --as NAME | codex-service|grok-service install|remove --as NAME | allow --as NAME yes|no | status | mcp | hook wake | hook allow');
     process.exit(cmd ? 1 : 0);
   }
 } catch (e) {
