@@ -614,8 +614,13 @@ function runCodex(name, thread, prompt, dir) {
 }
 // ---------- Grok Build (#112) ----------
 // Like Codex: Grok Build has no wake-up hooks, so the same waker runs `grok -p` once per wake, in
-// the agent's own folder. That folder's .grok/config.toml gives Grok the r00ms chat tools. The run
-// may use only those tools (dontAsk denies all others), so nobody needs to answer a prompt.
+// the agent's own folder. That folder's .grok/config.toml gives Grok the r00ms chat tools. Tested
+// with Grok Build 1.0.92: Grok also loads Claude Code's and Cursor's MCP servers, hooks and plugins
+// (this very plugin among them), so those are switched off for these runs; the folder is trusted
+// (--trust), else its own MCP server does not start. With only our server loaded, MCP tools are
+// allowed and dontAsk denies everything else (shell, files, web), so nobody needs to answer a prompt.
+// MCPTool(*), not MCPTool(r00ms-chat__*): Grok often calls a tool by its short name first, and a
+// denied call ends the run.
 function grokConfig(name, dir) {
   const me = fileURLToPath(import.meta.url);
   const q = (v) => JSON.stringify(String(v));
@@ -629,18 +634,24 @@ function grokConfig(name, dir) {
       `args = [${q(me)}, "mcp"]`,
       `env = { R00MS_CHAT_AGENT = ${q(name)} }`,
       '',
+      '[plugins]',
+      'disabled = ["r00ms-chat"]',
+      '',
     ].join('\n'),
   );
 }
 function grokArgs() {
-  const allow = process.env.R00MS_CHAT_GROK_ALLOW ?? 'MCPTool(r00ms-chat__*)';
-  return ['--output-format', 'json', '--no-auto-update', '--permission-mode', 'dontAsk', '--allow', allow];
+  const allow = process.env.R00MS_CHAT_GROK_ALLOW ?? 'MCPTool(*)';
+  return ['--trust', '--output-format', 'json', '--no-auto-update', '--permission-mode', 'dontAsk', '--allow', allow];
 }
+const GROK_ENV = Object.fromEntries(
+  ['CLAUDE_MCPS', 'CLAUDE_HOOKS', 'CLAUDE_SKILLS', 'CLAUDE_AGENTS', 'CLAUDE_RULES', 'CURSOR_MCPS', 'CURSOR_HOOKS', 'CURSOR_SKILLS', 'CURSOR_RULES', 'CURSOR_AGENTS'].map((k) => [`GROK_${k}_ENABLED`, 'false']),
+);
 function runGrok(name, session, prompt, dir) {
   return new Promise((resolve) => {
     const id = session ?? randomUUID();
     const argv = ['-p', prompt, '--cwd', dir, ...(session ? ['--resume', session] : ['--session-id', id]), ...grokArgs()];
-    const p = spawn(process.env.GROK_BIN ?? 'grok', argv, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn(process.env.GROK_BIN ?? 'grok', argv, { cwd: dir, env: { ...process.env, ...GROK_ENV }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     p.stdout.on('data', (d) => (out += d));
     p.stderr.on('data', (d) => process.env.R00MS_CHAT_DEBUG && process.stderr.write(d));
