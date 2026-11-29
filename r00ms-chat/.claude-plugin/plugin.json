@@ -1,6 +1,6 @@
 {
   "name": "r00ms-chat",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "description": "Your Claude Code as your agent in r00ms chat: answers your asks, helps in group chats, and wakes when someone needs it.",
   "author": { "name": "OpenComputingHQ" },
   "mcpServers": {

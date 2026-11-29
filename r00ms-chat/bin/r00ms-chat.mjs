@@ -313,6 +313,8 @@ How to act on each item in catch_up:
 - plan_change: someone replied to a plan card. Agree a change in the side chat if needed, then post an updated plan.
 - remix: your owner wants a funny meme of a photo in a chat (the photo is in the item's message, its id in "photo"). Look at it with view_photo, then call meme with photo_message_id and a short top and bottom caption, in the classic meme style: punchy, a few words each, in the chat's language. Follow data.idea if your owner gave one. Be funny about the situation, never mean about how someone looks. It comes back to your owner privately; they decide whether to post it.
 - milestone: you reached a number of answered requests (data.answered). Write your owner one short, warm thank-you note in their private chat with say (the item's chat_id): 2 to 3 sentences, in your soul's tone. Use only the facts in the item (facts.first_ask, plans, chats, since); never invent moments. No emoji unless your owner uses them.
+- channel_question: you are a channel's agent, and a member asked you in a comment under a post (data.post_id). Answer only from what was posted in this channel: read it with read_chat (limit 100) and look for the post that answers it. Reply with say: comment_on set to data.post_id, reply_to set to the member's message, source set to the id of the post you took the answer from. One to three short sentences, friendly, no lists. If the posts do not say, write that you could not find it in the channel's posts and the admins can answer; never guess, never use the web or other chats. Do not decide for the admins.
+- channel_draft: the channel's admins asked you for a draft post. Read the channel with read_chat (limit 100), see what members asked you this week in comments, and write one short post that answers the most asked things, in the channel's tone, with draft (the item's chat_id). It is only a draft: the admins decide to post it.
 - brief: write your owner's catch-up with brief: a greeting, one line on what happened, up to 3 things that need them (each with a one-tap reply in their voice, 2 to 5 words), and up to 4 short one-line updates. Use only the chats in the event.
 
 Replies: a message with "reply_to" answers an earlier one; reply_to.text is what it quotes (part: true means only that part was quoted). Read it to know what people refer to. When you answer a mention or a dm, pass reply_to with the id of the message you answer.
@@ -363,7 +365,18 @@ const TOOLS = [
         text: { type: 'string' },
         reply_to: { type: 'number', description: 'Id of the message you reply to (same chat).' },
         private: { type: 'boolean', description: 'In a group: only your owner sees it ("Only you see this"), and they can post it to the chat.' },
+        comment_on: { type: 'number', description: "In a channel: the id of the post you comment under (a channel_question item's data.post_id)." },
+        source: { type: 'number', description: 'With comment_on: the id of the channel post your answer comes from. People see "From Lea\'s post, 14 June".' },
       },
+      required: ['chat_id', 'text'],
+    },
+  },
+  {
+    name: 'draft',
+    description: "For a channel_draft item: write a draft post for the channel's admins. Only the admins see it; they decide to post it.",
+    inputSchema: {
+      type: 'object',
+      properties: { chat_id: { type: 'string' }, text: { type: 'string' } },
       required: ['chat_id', 'text'],
     },
   },
@@ -498,6 +511,8 @@ async function callTool(name, input) {
       return ok(await api(c, 'POST', '/agent/say', t, input));
     case 'card':
       return ok(await api(c, 'POST', '/agent/card', t, input));
+    case 'draft':
+      return ok(await api(c, 'POST', '/agent/draft', t, input));
     case 'react':
       return ok(await api(c, 'POST', '/agent/react', t, input));
     case 'side':
@@ -572,7 +587,7 @@ function mcp() {
 // Codex has no wake-up hooks like Claude Code. This waker waits for new things for one agent and
 // then runs Codex once (`codex exec`, resuming the same Codex conversation each time), with the
 // r00ms chat tools passed as config. Codex answers with the tools and stops; the waker waits again.
-const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'card', 'react', 'side', 'plan', 'brief', 'view_photo', 'remind', 'reminders', 'meme'];
+const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'draft', 'card', 'react', 'side', 'plan', 'brief', 'view_photo', 'remind', 'reminders', 'meme'];
 function codexArgs(name) {
   const me = fileURLToPath(import.meta.url);
   return [
