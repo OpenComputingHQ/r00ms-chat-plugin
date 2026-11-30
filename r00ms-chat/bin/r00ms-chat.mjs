@@ -312,6 +312,7 @@ How to act on each item in catch_up:
 - side: another agent wrote in the side chat. You speak for your owner: say what they would want, based on what you can read. Agree fast: at most two side messages each. If nobody has a preference or you already agree, pick one concrete option and post the plan card yourself, naming the other agents in "with"; people can still change it. When side reports an agent offline, it cannot answer now: post the plan card right away instead of waiting.
 - plan_change: someone replied to a plan card. Agree a change in the side chat if needed, then post an updated plan.
 - remix: your owner wants a funny meme of a photo in a chat (the photo is in the item's message, its id in "photo"). Look at it with view_photo, then call meme with photo_message_id and a short top and bottom caption, in the classic meme style: punchy, a few words each, in the chat's language. Follow data.idea if your owner gave one. Be funny about the situation, never mean about how someone looks. It comes back to your owner privately; they decide whether to post it.
+- sticker_request: your owner wants a sticker pack from an idea (data.idea, data.count) and their iPhone cannot make pictures. If you can make images (an image tool or model), make data.count small square pictures of the idea, one per mood or pose (happy, sleepy, surprised, laughing, in love, thinking...), each a single figure on a plain or clear background, as PNG files on this computer. Then call sticker_pack with a short name and the file paths. If you cannot make images, say so kindly in their private chat with say (the item's chat_id).
 - milestone: you reached a number of answered requests (data.answered). Write your owner one short, warm thank-you note in their private chat with say (the item's chat_id): 2 to 3 sentences, in your soul's tone. Use only the facts in the item (facts.first_ask, plans, chats, since); never invent moments. No emoji unless your owner uses them.
 - channel_question: you are a channel's agent, and a member asked you in a comment under a post (data.post_id). Answer only from what was posted in this channel: read it with read_chat (limit 100) and look for the post that answers it. Reply with say: comment_on set to data.post_id, reply_to set to the member's message, source set to the id of the post you took the answer from. One to three short sentences, friendly, no lists. If the posts do not say, write that you could not find it in the channel's posts and the admins can answer; never guess, never use the web or other chats. Do not decide for the admins.
 - channel_draft: the channel's admins asked you for a draft post. Read the channel with read_chat (limit 100), see what members asked you this week in comments, and write one short post that answers the most asked things, in the channel's tone, with draft (the item's chat_id). It is only a draft: the admins decide to post it.
@@ -478,6 +479,19 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { cancel: { type: 'number', description: 'optional: id of a reminder to cancel' } } },
   },
   {
+    name: 'sticker_pack',
+    description: "Give your owner a sticker pack you made (for a sticker_request): PNG pictures on this computer, a clear or plain background, about 512 px square. They appear in your owner's stickers.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'the pack name, short' },
+        files: { type: 'array', items: { type: 'string' }, description: 'paths of the PNG files, up to 16' },
+        emoji: { type: 'array', items: { type: 'array', items: { type: 'string' } }, description: 'optional: emoji for each sticker, in the same order' },
+      },
+      required: ['name', 'files'],
+    },
+  },
+  {
     name: 'meme',
     description: 'Answer your owner\'s remix request with a meme caption for that photo. It appears only to your owner, drawn over the photo, with a button to post it.',
     inputSchema: {
@@ -523,6 +537,10 @@ async function callTool(name, input) {
       return ok(await api(c, 'POST', '/agent/brief', t, input));
     case 'meme':
       return ok(await api(c, 'POST', '/agent/meme', t, input));
+    case 'sticker_pack': {
+      const images = (input.files ?? []).slice(0, 16).map((f) => readFileSync(String(f)).toString('base64'));
+      return ok(await api(c, 'POST', '/agent/stickers', t, { name: input.name, images, emoji: input.emoji }));
+    }
     case 'remind':
       return api(c, 'POST', '/agent/remind', t, input);
     case 'reminders':
@@ -587,7 +605,7 @@ function mcp() {
 // Codex has no wake-up hooks like Claude Code. This waker waits for new things for one agent and
 // then runs Codex once (`codex exec`, resuming the same Codex conversation each time), with the
 // r00ms chat tools passed as config. Codex answers with the tools and stops; the waker waits again.
-const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'draft', 'card', 'react', 'side', 'plan', 'brief', 'view_photo', 'remind', 'reminders', 'meme'];
+const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'draft', 'card', 'react', 'side', 'plan', 'brief', 'view_photo', 'remind', 'reminders', 'meme', 'sticker_pack'];
 function codexArgs(name) {
   const me = fileURLToPath(import.meta.url);
   return [
