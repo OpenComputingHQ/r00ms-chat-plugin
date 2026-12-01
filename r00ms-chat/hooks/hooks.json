@@ -47,6 +47,17 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/r00ms-chat.mjs\" hook work",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

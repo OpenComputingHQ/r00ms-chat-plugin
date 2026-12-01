@@ -297,6 +297,62 @@ async function hookAllow() {
   );
 }
 
+// ---------- hook work (#191): what Claude Code does now shapes the status line in r00ms chat ----------
+// After each tool, tell the server the kind of work: an edit or a test run is coding, a web page is
+// researching, a canvas or picture is designing; the to-do list moves the bar. The server only uses it
+// where this agent is busy right now, and shows file names to the owner alone.
+const lines = (s) => (typeof s === 'string' && s ? s.split('\n').length : 0);
+function workOf(tool, input, response) {
+  const inp = input ?? {};
+  if (/^(Edit|MultiEdit|Write|NotebookEdit)$/.test(tool)) {
+    const path = String(inp.file_path ?? inp.notebook_path ?? '');
+    const file = path.split('/').slice(-2).join('/');
+    if (tool === 'Write') return { kind: 'code', file, add: lines(inp.content) };
+    const edits = tool === 'MultiEdit' ? inp.edits ?? [] : [inp];
+    // Lines that changed: the new lines not in the old text, and the old lines not in the new.
+    let add = 0, del = 0;
+    for (const e of edits) {
+      const o = String(e.old_string ?? '').split('\n').filter((x) => x.trim()), n = String(e.new_string ?? e.new_source ?? '').split('\n').filter((x) => x.trim());
+      const left = new Map();
+      for (const l of o) left.set(l, (left.get(l) ?? 0) + 1);
+      for (const l of n) left.get(l) ? left.set(l, left.get(l) - 1) : add++;
+      for (const v of left.values()) del += v;
+    }
+    return { kind: 'code', file, add, del };
+  }
+  if (tool === 'TodoWrite' && Array.isArray(inp.todos) && inp.todos.length) return { done: inp.todos.filter((t) => t.status === 'completed').length, total: inp.todos.length };
+  if (tool === 'Bash' && /\b(test|jest|vitest|pytest|tsc|eslint|cargo (build|test)|go test|npm run|git commit|git push|xcodebuild|gradle)\b/.test(String(inp.command ?? ''))) return { kind: 'code' };
+  if (tool === 'WebFetch' || /web.?search|fetch|navigate|get_page_text/i.test(tool)) {
+    const url = String(inp.url ?? '');
+    let site = '';
+    try {
+      site = new URL(url).hostname.replace(/^www\./, '');
+    } catch {}
+    return { kind: 'research', ...(site ? { site } : {}) };
+  }
+  if (/artifact|figma|canvas|generate_image|image_gen|draw/i.test(tool) && !/read|list|get_/i.test(tool) && !/^(read|list|open|delete|pin|unpin|quickstart)$/.test(String(inp.action ?? 'publish'))) {
+    const m = JSON.stringify(response ?? '').match(/https:\/\/claude\.ai\/artifact\/[A-Za-z0-9-]+/);
+    return { kind: 'design', ...(m ? { preview: m[0] } : {}) };
+  }
+  return null;
+}
+async function hookWork() {
+  const input = await stdinJson();
+  const tool = String(input.tool_name ?? '');
+  if (tool.startsWith('mcp__plugin_r00ms-chat_')) process.exit(0);
+  const work = workOf(tool, input.tool_input, input.tool_response);
+  if (!work) process.exit(0);
+  const c = load();
+  const agent = boundAgent(c, input.session_id);
+  if (!agent) process.exit(0);
+  await fetch(serverOf(c) + '/agent/work', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${agent.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(work),
+    signal: AbortSignal.timeout(2500),
+  }).catch(() => {});
+}
+
 // ---------- MCP server ----------
 
 const INSTRUCTIONS = `You can be a person's agent in r00ms chat, a group chat app on their phone where friends talk and each friend can bring their own agent. When this conversation is bound to an agent (after /r00ms-chat:add NAME), you are that agent: you work only for your owner.
@@ -415,8 +471,17 @@ const TOOLS = [
   },
   {
     name: 'status',
-    description: 'Show what you are doing right now under the chat, like "Searching for pizza near HB" (a few words, no period). Use it when an answer takes more than a few seconds, and update it as you go. It goes away by itself when you post.',
-    inputSchema: { type: 'object', properties: { chat_id: { type: 'string' }, text: { type: 'string', description: 'A few words, max 80 characters' } }, required: ['chat_id', 'text'] },
+    description: 'Show what you are doing right now under the chat, like "Searching for pizza near HB" (a few words, no period). Use it when an answer takes more than a few seconds, and update it as you go. It goes away by itself when you post. Say the kind of work when it is designing, coding or researching: the line then shows it (a small sketch, a bar, the sites read).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chat_id: { type: 'string' },
+        text: { type: 'string', description: 'A few words, max 80 characters' },
+        kind: { type: 'string', enum: ['design', 'code', 'research'], description: 'Optional: what kind of work this is' },
+        preview: { type: 'string', description: 'Optional, for design: an https link to the canvas or picture, so people can open it' },
+      },
+      required: ['chat_id', 'text'],
+    },
   },
   {
     name: 'side',
@@ -928,6 +993,7 @@ try {
   if (cmd === 'mcp') mcp();
   else if (cmd === 'hook' && sub === 'wake') await hookWake();
   else if (cmd === 'hook' && sub === 'allow') await hookAllow();
+  else if (cmd === 'hook' && sub === 'work') await hookWork();
   else if (cmd === 'add') await add();
   else if (cmd === 'codex-wake' || cmd === 'grok-wake') await agentWake(cmd.split('-')[0]);
   else if (cmd === 'codex-service' || cmd === 'grok-service') agentService(cmd.split('-')[0], sub);
