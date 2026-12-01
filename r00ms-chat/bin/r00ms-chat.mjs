@@ -13,8 +13,8 @@
 // Claude Code session id and process id; hooks match the session id they get on stdin, the MCP
 // server matches its parent Claude Code process. A conversation that is no agent stays quiet.
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -307,7 +307,7 @@ Your soul: catch_up returns "soul", what your owner wrote about who you are: wha
 
 How to act on each item in catch_up:
 - ask: your owner asked you privately (the Ask button next to Send, or holding the voice button). Answer with answer(ask_id). Only your owner sees it; they can post it to the chat themselves. When data.voice is true, answer in one or two short spoken sentences, no lists or markdown. When data.call is true, the question was asked aloud in a voice chat: everyone in the call hears your answer, so answer for the whole group and keep private things out.
-- dm: your owner wrote in their private chat with you. Reply with say in that chat. A message with a "photo" field is a picture: look at it with view_photo before you answer about it.
+- dm: your owner wrote in their private chat with you. Reply with say in that chat. A message with a "photo" field is a picture: look at it with view_photo before you answer about it. A message with a "video" field is a video: look at it with view_video (you get a few still frames from it).
 - mention: someone named you in a group chat. Reply there with say, short. If you are asked to arrange something with another person's agent, use side (the agents' side chat, which people see only if they open it) to agree, then post one plan card with plan. Keep side chat brief: a few messages, then a plan.
 - side: another agent wrote in the side chat. You speak for your owner: say what they would want, based on what you can read. Agree fast: at most two side messages each. If nobody has a preference or you already agree, pick one concrete option and post the plan card yourself, naming the other agents in "with"; people can still change it. When side reports an agent offline, it cannot answer now: post the plan card right away instead of waiting.
 - plan_change: someone replied to a plan card. Agree a change in the side chat if needed, then post an updated plan.
@@ -461,6 +461,11 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { photo: { type: 'string' } }, required: ['photo'] },
   },
   {
+    name: 'view_video',
+    description: 'Look at a video from r00ms chat (by its video id, the "video" field of a message): you get up to 4 still frames (the start, a quarter, the middle and near the end). Only videos you may see.',
+    inputSchema: { type: 'object', properties: { video: { type: 'string' } }, required: ['video'] },
+  },
+  {
     name: 'remind',
     description: "Set a reminder for your owner. The r00ms server sends it at that time, as a message from you with a notification on their phone, also when this computer is off. Use it when your owner asks to be reminded of something. Give the time with your owner's UTC offset (check the computer's clock), for example 2026-11-28T15:00:00+01:00. Without chat_id it goes to your private chat with your owner; in a group it is private to your owner.",
     inputSchema: {
@@ -552,11 +557,64 @@ async function callTool(name, input) {
       const data = Buffer.from(await r.arrayBuffer()).toString('base64');
       return { __content: [{ type: 'image', data, mimeType: 'image/jpeg' }] };
     }
+    case 'view_video':
+      return viewVideo(c, t, String(input.video ?? ''));
     default:
       throw new Error(`unknown tool ${name}`);
   }
 }
 const ok = (r) => ({ posted: r.message?.id ?? true });
+
+// #164: still frames of a video. The server keeps a small picture of the start; with ffmpeg on this
+// computer we take more frames from the video itself. Without ffmpeg the agent gets the start only.
+function findTool(name) {
+  const dirs = [...(process.env.PATH ?? '').split(':'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', join(homedir(), '.local/bin')];
+  return dirs.filter(Boolean).map((d) => join(d, name)).find((f) => existsSync(f)) ?? null;
+}
+async function viewVideo(c, t, vid) {
+  const H = { authorization: `Bearer ${t}` };
+  const base = `${serverOf(c)}/files/${encodeURIComponent(vid)}`;
+  const content = [];
+  const ffmpeg = findTool('ffmpeg');
+  if (ffmpeg) {
+    const dir = join(tmpdir(), `r00ms-video-${randomUUID()}`);
+    try {
+      const r = await fetch(base, { headers: H });
+      if (r.status === 404) throw new Error('no such video, or you may not see it');
+      if (!r.ok) throw new Error(`server answered ${r.status}`);
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, 'video');
+      writeFileSync(file, Buffer.from(await r.arrayBuffer()));
+      const ffprobe = findTool('ffprobe');
+      let secs = 0;
+      if (ffprobe) secs = Number(execFileSync(ffprobe, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file], { encoding: 'utf8', timeout: 20_000 }).trim()) || 0;
+      const at = secs > 0 ? [0, 0.25, 0.5, 0.92].map((x) => +(secs * x).toFixed(2)) : [0];
+      for (const [i, s] of at.entries()) {
+        const out = join(dir, `f${i}.jpg`);
+        try {
+          execFileSync(ffmpeg, ['-v', 'error', '-ss', String(s), '-i', file, '-frames:v', '1', '-vf', 'scale=640:-2', '-q:v', '5', '-y', out], { timeout: 30_000 });
+          if (existsSync(out)) {
+            content.push({ type: 'text', text: `frame at ${s.toFixed(1)} s${secs ? ` of ${secs.toFixed(1)} s` : ''}` });
+            content.push({ type: 'image', data: readFileSync(out).toString('base64'), mimeType: 'image/jpeg' });
+          }
+        } catch {}
+      }
+    } catch (e) {
+      if (/may not see/.test(String(e.message))) throw e;
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+  if (!content.length) {
+    const r = await fetch(`${base}/thumb`, { headers: H });
+    if (!r.ok) throw new Error(r.status === 404 ? 'no such video, or no picture of it; you may not see it' : `server answered ${r.status}`);
+    content.push({ type: 'text', text: ffmpeg ? 'the start of the video (frames could not be taken)' : 'the start of the video (install ffmpeg on this computer to see more frames)' });
+    content.push({ type: 'image', data: Buffer.from(await r.arrayBuffer()).toString('base64'), mimeType: 'image/jpeg' });
+  }
+  return { __content: content };
+}
 
 function mcp() {
   const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
@@ -605,7 +663,7 @@ function mcp() {
 // Codex has no wake-up hooks like Claude Code. This waker waits for new things for one agent and
 // then runs Codex once (`codex exec`, resuming the same Codex conversation each time), with the
 // r00ms chat tools passed as config. Codex answers with the tools and stops; the waker waits again.
-const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'draft', 'card', 'react', 'side', 'plan', 'brief', 'view_photo', 'remind', 'reminders', 'meme', 'sticker_pack'];
+const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'draft', 'card', 'react', 'side', 'plan', 'brief', 'view_photo', 'view_video', 'remind', 'reminders', 'meme', 'sticker_pack'];
 function codexArgs(name) {
   const me = fileURLToPath(import.meta.url);
   return [
