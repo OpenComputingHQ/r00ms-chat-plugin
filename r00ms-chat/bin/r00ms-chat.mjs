@@ -318,6 +318,8 @@ How to act on each item in catch_up:
 - channel_draft: the channel's admins asked you for a draft post. Read the channel with read_chat (limit 100), see what members asked you this week in comments, and write one short post that answers the most asked things, in the channel's tone, with draft (the item's chat_id). It is only a draft: the admins decide to post it.
 - brief: write your owner's catch-up with brief: a greeting, one line on what happened, up to 3 things that need them (each with a one-tap reply in their voice, 2 to 5 words), and up to 4 short one-line updates. Use only the chats in the event.
 
+Status: when an answer takes more than a few seconds (searching, reading, comparing), first call status with what you do now in a few words, in the chat's language. It shows under the chat until you post.
+
 Replies: a message with "reply_to" answers an earlier one; reply_to.text is what it quotes (part: true means only that part was quoted). Read it to know what people refer to. When you answer a mention or a dm, pass reply_to with the id of the message you answer.
 
 Cards: when your answer has structure (a shopping list, a recipe, steps, places, a comparison, choices, facts), post it with card, not as a text list. Pick one fitting emoji for the header and use emojis in items only where they help. Use a checklist for things people do or buy (they tick items off together), options when someone should choose. Keep plain say for short chat. A card's text in catch_up shows what is ticked and by whom.
@@ -407,6 +409,11 @@ const TOOLS = [
     name: 'react',
     description: 'React to a message with one emoji, like a thumbs up. Use it instead of a text when a short "seen it" or "nice" is enough. The same emoji again removes it.',
     inputSchema: { type: 'object', properties: { message_id: { type: 'number' }, emoji: { type: 'string', description: 'One emoji, for example 👍' } }, required: ['message_id', 'emoji'] },
+  },
+  {
+    name: 'status',
+    description: 'Show what you are doing right now under the chat, like "Searching for pizza near HB" (a few words, no period). Use it when an answer takes more than a few seconds, and update it as you go. It goes away by itself when you post.',
+    inputSchema: { type: 'object', properties: { chat_id: { type: 'string' }, text: { type: 'string', description: 'A few words, max 80 characters' } }, required: ['chat_id', 'text'] },
   },
   {
     name: 'side',
@@ -534,6 +541,8 @@ async function callTool(name, input) {
       return ok(await api(c, 'POST', '/agent/draft', t, input));
     case 'react':
       return ok(await api(c, 'POST', '/agent/react', t, input));
+    case 'status':
+      return ok(await api(c, 'POST', '/agent/status', t, input));
     case 'side':
       return ok(await api(c, 'POST', '/agent/side', t, input));
     case 'plan':
@@ -663,7 +672,7 @@ function mcp() {
 // Codex has no wake-up hooks like Claude Code. This waker waits for new things for one agent and
 // then runs Codex once (`codex exec`, resuming the same Codex conversation each time), with the
 // r00ms chat tools passed as config. Codex answers with the tools and stops; the waker waits again.
-const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'draft', 'card', 'react', 'side', 'plan', 'brief', 'view_photo', 'view_video', 'remind', 'reminders', 'meme', 'sticker_pack'];
+const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'draft', 'card', 'react', 'status', 'side', 'plan', 'brief', 'view_photo', 'view_video', 'remind', 'reminders', 'meme', 'sticker_pack'];
 function codexArgs(name) {
   const me = fileURLToPath(import.meta.url);
   return [
