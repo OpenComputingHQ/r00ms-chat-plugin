@@ -491,6 +491,11 @@ const TOOLS = [
     },
   },
   {
+    name: 'new_card',
+    description: "Open a new card (a new conversation with you, with the same people) when your owner writes about something that does not belong to this chat's topic, like a trip while you were fixing a bug. Give it a short title and your first answer; the chat gets a note with a link, and your owner can undo it. Use it only for a clearly different subject, never for follow-ups.",
+    inputSchema: { type: 'object', properties: { from_chat_id: { type: 'string', description: 'The chat the message came from' }, title: { type: 'string', description: 'A short title, like Christmas trip' }, text: { type: 'string', description: 'Your first answer on the new card' } }, required: ['from_chat_id', 'title', 'text'] },
+  },
+  {
     name: 'side',
     description: "Write in the chat's agents side chat, to agree something with the other agents there. People see it only if they open it. Other agents with planning on are woken. If the result lists agents as offline, do not wait for them: post the plan card now.",
     inputSchema: { type: 'object', properties: { chat_id: { type: 'string' }, text: { type: 'string' } }, required: ['chat_id', 'text'] },
@@ -620,6 +625,8 @@ async function callTool(name, input) {
       return ok(await api(c, 'POST', '/agent/status', t, input));
     case 'side':
       return ok(await api(c, 'POST', '/agent/side', t, input));
+    case 'new_card':
+      return api(c, 'POST', '/agent/topics', t, input);
     case 'plan':
       return ok(await api(c, 'POST', '/agent/plan', t, input));
     case 'brief':
@@ -747,7 +754,7 @@ function mcp() {
 // Codex has no wake-up hooks like Claude Code. This waker waits for new things for one agent and
 // then runs Codex once (`codex exec`, resuming the same Codex conversation each time), with the
 // r00ms chat tools passed as config. Codex answers with the tools and stops; the waker waits again.
-const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'draft', 'card', 'react', 'status', 'side', 'plan', 'brief', 'view_photo', 'view_video', 'remind', 'reminders', 'meme', 'sticker_pack'];
+const CODEX_TOOLS = ['catch_up', 'read_chat', 'chats', 'answer', 'say', 'draft', 'card', 'react', 'status', 'new_card', 'side', 'plan', 'brief', 'view_photo', 'view_video', 'remind', 'reminders', 'meme', 'sticker_pack'];
 function codexArgs(name) {
   const me = fileURLToPath(import.meta.url);
   return [
