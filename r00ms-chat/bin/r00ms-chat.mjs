@@ -323,12 +323,19 @@ function workOf(tool, input, response) {
   if (tool === 'TodoWrite' && Array.isArray(inp.todos) && inp.todos.length) return { done: inp.todos.filter((t) => t.status === 'completed').length, total: inp.todos.length };
   if (tool === 'Bash' && /\b(test|jest|vitest|pytest|tsc|eslint|cargo (build|test)|go test|npm run|git commit|git push|xcodebuild|gradle)\b/.test(String(inp.command ?? ''))) return { kind: 'code' };
   if (tool === 'WebFetch' || /web.?search|fetch|navigate|get_page_text/i.test(tool)) {
-    const url = String(inp.url ?? '');
-    let site = '';
-    try {
-      site = new URL(url).hostname.replace(/^www\./, '');
-    } catch {}
-    return { kind: 'research', ...(site ? { site } : {}) };
+    const host = (u) => {
+      try {
+        return new URL(u).hostname.replace(/^www\./, '');
+      } catch {
+        return '';
+      }
+    };
+    // #194: a page has its url; a web search has none, so its sites come from the result links.
+    const site = host(String(inp.url ?? ''));
+    if (site) return { kind: 'research', site };
+    const found = [...JSON.stringify(response ?? '').matchAll(/https?:\/\/[^\s"'\\)<>\]]+/g)].map((m) => host(m[0])).filter((h) => h && !/(^|\.)(google|gstatic|googleusercontent|bing|duckduckgo|anthropic|claude)\.(com|ai)$/.test(h));
+    const sites = [...new Set(found)].slice(0, 5);
+    return { kind: 'research', ...(sites.length ? { sites } : {}) };
   }
   if (/artifact|figma|canvas|generate_image|image_gen|draw/i.test(tool) && !/read|list|get_/i.test(tool) && !/^(read|list|open|delete|pin|unpin|quickstart)$/.test(String(inp.action ?? 'publish'))) {
     const m = JSON.stringify(response ?? '').match(/https:\/\/claude\.ai\/artifact\/[A-Za-z0-9-]+/);
