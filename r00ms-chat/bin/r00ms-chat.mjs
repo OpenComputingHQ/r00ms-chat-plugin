@@ -318,6 +318,8 @@ How to act on each item in catch_up:
 - channel_draft: the channel's admins asked you for a draft post. Read the channel with read_chat (limit 100), see what members asked you this week in comments, and write one short post that answers the most asked things, in the channel's tone, with draft (the item's chat_id). It is only a draft: the admins decide to post it.
 - brief: write your owner's catch-up with brief: a greeting, one line on what happened, up to 3 things that need them (each with a one-tap reply in their voice, 2 to 5 words), and up to 4 short one-line updates. Use only the chats in the event.
 
+Needs you: when you can not go on without your owner (a choice, an OK, a payment), say it with say and needs_you set to true; only for your owner, only when it really waits for them.
+
 Status: when an answer takes more than a few seconds (searching, reading, comparing), first call status with what you do now in a few words, in the chat's language. It shows under the chat until you post.
 
 Replies: a message with "reply_to" answers an earlier one; reply_to.text is what it quotes (part: true means only that part was quoted). Read it to know what people refer to. When you answer a mention or a dm, pass reply_to with the id of the message you answer.
@@ -368,6 +370,7 @@ const TOOLS = [
         text: { type: 'string' },
         reply_to: { type: 'number', description: 'Id of the message you reply to (same chat).' },
         private: { type: 'boolean', description: 'In a group: only your owner sees it ("Only you see this"), and they can post it to the chat.' },
+        needs_you: { type: 'boolean', description: 'true when this message waits for your owner to decide, approve or pay. Their Home shows it in orange as Needs you until they answer.' },
         comment_on: { type: 'number', description: "In a channel: the id of the post you comment under (a channel_question item's data.post_id)." },
         source: { type: 'number', description: 'With comment_on: the id of the channel post your answer comes from. People see "From Lea\'s post, 14 June".' },
       },
