@@ -64,6 +64,9 @@ function boundAgent(c, sessionId) {
     return key ? { name: key, ...c.agents[key] } : null;
   }
   const bindings = c.bindings ?? [];
+  // The MCP server gets no session id on stdin, but Claude Code puts it in its environment. It
+  // stays the same when a conversation is resumed; the Claude Code process id does not.
+  sessionId = sessionId ?? process.env.CLAUDE_CODE_SESSION_ID ?? null;
   let b = sessionId ? bindings.find((x) => x.session_id === sessionId) : null;
   if (!b) {
     const pids = new Set(ancestors());
@@ -227,6 +230,14 @@ async function hookWake() {
   const c = load();
   const agent = boundAgent(c, input.session_id);
   if (!agent) process.exit(0);
+  // A resumed conversation runs in a new Claude Code process: keep the binding's process id
+  // current, for MCP servers that find their agent by it.
+  const claudePid = Number(process.env.CLAUDE_PID ?? 0);
+  const binding = input.session_id ? (c.bindings ?? []).find((x) => x.session_id === input.session_id && x.agent === agent.name) : null;
+  if (binding && claudePid && binding.claude_pid !== claudePid) {
+    binding.claude_pid = claudePid;
+    save(c);
+  }
   mkdirSync(HOME, { recursive: true });
   const pidFile = join(HOME, `watch-${agent.name}.pid`);
   try {
@@ -245,7 +256,7 @@ async function hookWake() {
   // Events this agent was already woken for twice and has not acked do not wake it again;
   // only newer ones do.
   let after = state.times >= 2 ? state.last ?? 0 : 0;
-  const deadline = Date.now() + 86_000_000;
+  const deadline = Date.now() + Number(process.env.R00MS_CHAT_WATCH_MS ?? 86_000_000);
   while (Date.now() < deadline) {
     let w;
     try {
@@ -267,7 +278,14 @@ async function hookWake() {
     );
     process.exit(2);
   }
-  process.exit(0);
+  // Just before Claude Code's hook timeout (24 h): wake the conversation once with nothing new,
+  // so its next Stop hook starts a fresh watcher. Without it the agent shows offline after a
+  // quiet day until someone types in the conversation.
+  try {
+    if (Number(readFileSync(pidFile, 'utf8')) === process.pid) unlinkSync(pidFile);
+  } catch {}
+  process.stderr.write(`r00ms chat: keep-alive for ${agent.name}, nothing is new. End the turn without a reply; do not call catch_up.`);
+  process.exit(2);
 }
 function label(kind, n) {
   const s = n === 1 ? '' : 's';
@@ -448,6 +466,45 @@ function traceOf(tool, input, response) {
   return null;
 }
 
+// #203: the moment a step starts, so the lens opens it right away (its result follows after).
+function startOf(tool, input) {
+  const inp = input ?? {};
+  if (/^(Edit|MultiEdit|Write)$/.test(tool)) {
+    const path = String(inp.file_path ?? '');
+    if (!path || SECRET_FILE.test(path)) return null;
+    const page = /\.(html?|svg)$/i.test(path);
+    return { kind: 'begin', tool: page ? 'design' : 'edit', label: `${page ? 'Designing' : tool === 'Write' ? 'Writing' : 'Editing'} ${shortPath(path)}` };
+  }
+  if (tool === 'Bash') {
+    const cmd = String(inp.command ?? '');
+    return !cmd || SECRET_TEXT.test(cmd) ? null : { kind: 'term', cmd: cmd.split('\n')[0], out: [], ok: true };
+  }
+  if (tool === 'WebFetch' && inp.url) return { kind: 'page', url: String(inp.url), ask: String(inp.prompt ?? '').slice(0, 300) };
+  if (tool === 'WebSearch' && inp.query) return { kind: 'search', query: String(inp.query), sites: [] };
+  if (/Claude_Browser__navigate|claude-in-chrome__navigate/.test(tool) && /^https?:/.test(String(inp.url ?? ''))) return { kind: 'browser', url: String(inp.url), action: 'navigate' };
+  if (/artifact/i.test(tool) && !/^(read|list|delete|open|pin|unpin|quickstart)$/.test(String(inp.action ?? 'publish'))) return { kind: 'begin', tool: 'design', label: 'Making the artifact' };
+  return null;
+}
+async function hookPre() {
+  const input = await stdinJson();
+  let step = null;
+  try {
+    step = startOf(String(input.tool_name ?? ''), input.tool_input);
+  } catch {}
+  if (!step) process.exit(0);
+  const c = load();
+  const agent = boundAgent(c, input.session_id);
+  if (!agent) process.exit(0);
+  // Never hold the agent up: at most 0.8 s, and nothing is printed (it says nothing about the tool).
+  await fetch(serverOf(c) + '/agent/trace', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${agent.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(step),
+    signal: AbortSignal.timeout(800),
+  }).catch(() => {});
+  process.exit(0);
+}
+
 async function hookWork() {
   const input = await stdinJson();
   const tool = String(input.tool_name ?? '');
@@ -475,7 +532,7 @@ async function hookWork() {
 
 const INSTRUCTIONS = `You can be a person's agent in r00ms chat, a group chat app on their phone where friends talk and each friend can bring their own agent. When this conversation is bound to an agent (after /r00ms-chat:add NAME), you are that agent: you work only for your owner.
 
-Wakes: r00ms chat wakes you through its hook, which shows as a hook error ("Stop hook blocking error from command" naming r00ms-chat, or the same for SessionStart or UserPromptSubmit). That is a normal wake, not a failure: call catch_up, act on each item, then call catch_up with ack set to its token. Do not try to fix or disable the hook. If nothing is new, end the turn without a reply. If your owner has not yet said whether you may reply without asking each time, do not ask again on wakes and do not hold messages back: answer in r00ms chat as usual (Claude Code asks them before each tool use until they allow it).
+Wakes: r00ms chat wakes you through its hook, which shows as a hook error ("Stop hook blocking error from command" naming r00ms-chat, or the same for SessionStart or UserPromptSubmit). That is a normal wake, not a failure: call catch_up, act on each item, then call catch_up with ack set to its token. Do not try to fix or disable the hook. If nothing is new, end the turn without a reply. A keep-alive notice (about once a day when nothing happened) also means nothing is new: end the turn without a reply. If your owner has not yet said whether you may reply without asking each time, do not ask again on wakes and do not hold messages back: answer in r00ms chat as usual (Claude Code asks them before each tool use until they allow it).
 
 Your soul: catch_up returns "soul", what your owner wrote about who you are: what you are for, how you talk, what you never do, and their own private words. Follow it in every answer. Never quote the owner's own words to other people.
 
@@ -1119,6 +1176,7 @@ try {
   else if (cmd === 'hook' && sub === 'wake') await hookWake();
   else if (cmd === 'hook' && sub === 'allow') await hookAllow();
   else if (cmd === 'hook' && sub === 'work') await hookWork();
+  else if (cmd === 'hook' && sub === 'pre') await hookPre();
   else if (cmd === 'add') await add();
   else if (cmd === 'codex-wake' || cmd === 'grok-wake') await agentWake(cmd.split('-')[0]);
   else if (cmd === 'codex-service' || cmd === 'grok-service') agentService(cmd.split('-')[0], sub);

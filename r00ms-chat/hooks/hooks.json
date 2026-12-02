@@ -46,6 +46,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "^(Edit|MultiEdit|Write|Bash|WebFetch|WebSearch|mcp__.*navigate|mcp__.*[Aa]rtifact.*|Artifact)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/r00ms-chat.mjs\" hook pre",
+            "timeout": 3
+          }
+        ]
       }
     ],
     "PostToolUse": [
