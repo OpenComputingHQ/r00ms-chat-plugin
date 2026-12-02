@@ -343,21 +343,132 @@ function workOf(tool, input, response) {
   }
   return null;
 }
+// ---------- #203 (boards 319–323): through the agent's eyes ----------
+// What it really touched, for its owner's Canvas: the lines around an edit, a command and what it
+// printed, its browser's screenshots and clicks, a page or search it read, a page it designs, its to-dos.
+// Anything that looks like a secret is left out.
+const SECRET_FILE = /(^|\/)(\.env[^/]*|.*secret.*|.*credential.*|id_rsa[^/]*|.*\.pem|.*\.key|\.npmrc|\.netrc)$/i;
+const SECRET_TEXT = /(api[_-]?key|secret|passw(or)?d|token|bearer\s|authorization:|private[_-]?key)/i;
+const LANG = { ts: 'ts', tsx: 'ts', js: 'js', mjs: 'js', cjs: 'js', jsx: 'js', py: 'py', rs: 'rs', go: 'go', swift: 'swift', css: 'css', html: 'html', json: 'json', md: 'md', sh: 'sh', rb: 'rb', java: 'java', kt: 'kt' };
+const shortPath = (p) => String(p ?? '').split('/').slice(-3).join('/');
+function textOf(response) {
+  if (typeof response === 'string') return response;
+  const blocks = Array.isArray(response) ? response : Array.isArray(response?.content) ? response.content : null;
+  if (blocks) return blocks.map((b) => (typeof b === 'string' ? b : b?.text ?? '')).join('\n');
+  if (response && typeof response === 'object') return [response.stdout, response.stderr, response.result, response.text].filter((x) => typeof x === 'string').join('\n');
+  return '';
+}
+function imageOf(response) {
+  const seen = [];
+  const walk = (v) => {
+    if (!v || typeof v !== 'object' || seen.length) return;
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (v.type === 'image') {
+      const data = v.data ?? v.source?.data;
+      const mime = v.mimeType ?? v.source?.media_type ?? 'image/jpeg';
+      if (typeof data === 'string' && data.length < 1_300_000) seen.push(`data:${mime};base64,${data}`);
+      return;
+    }
+    for (const k of Object.keys(v)) walk(v[k]);
+  };
+  walk(response);
+  return seen[0];
+}
+function codeStep(path, oldStr, newStr, isWrite) {
+  if (!path || SECRET_FILE.test(path)) return null;
+  const ext = path.split('.').pop().toLowerCase();
+  let content = '';
+  try {
+    content = readFileSync(path, 'utf8');
+  } catch {}
+  const all = content.split('\n');
+  const neu = String(newStr ?? '').split('\n');
+  const old = isWrite ? [] : String(oldStr ?? '').split('\n');
+  const at = newStr ? content.indexOf(newStr) : -1;
+  const start = at >= 0 ? content.slice(0, at).split('\n').length : 1; // 1-based line of the new text
+  const lines = [];
+  if (isWrite) all.slice(0, 60).forEach((t, i) => lines.push({ n: i + 1, t, k: 'add' }));
+  else {
+    for (let i = Math.max(1, start - 4); i < start; i++) lines.push({ n: i, t: all[i - 1] ?? '', k: 'ctx' });
+    const same = (a, b) => a.trim() === b.trim();
+    // Old lines that are gone show struck out, then the new ones; unchanged lines stay plain.
+    for (const t of old) if (!neu.some((x) => same(x, t))) lines.push({ t, k: 'del' });
+    neu.forEach((t, i) => lines.push({ n: start + i, t, k: old.some((x) => same(x, t)) ? 'ctx' : 'add' }));
+    const end = start + neu.length;
+    for (let i = end; i < end + 4 && i <= all.length; i++) lines.push({ n: i, t: all[i - 1] ?? '', k: 'ctx' });
+  }
+  const add = lines.filter((l) => l.k === 'add').length, del = lines.filter((l) => l.k === 'del').length;
+  const steps = [{ kind: 'code', file: shortPath(path), lang: LANG[ext], lines: lines.slice(0, 80), add, del }];
+  // A page it writes is a design: the lens draws the file itself.
+  if (/^(html?|svg)$/.test(ext) && content && content.length < 400_000) steps.push({ kind: 'design', file: shortPath(path), html: content });
+  return steps;
+}
+function traceOf(tool, input, response) {
+  const inp = input ?? {};
+  if (tool === 'Write') return codeStep(inp.file_path, '', inp.content, true);
+  if (tool === 'Edit') return codeStep(inp.file_path, inp.old_string, inp.new_string, false);
+  if (tool === 'MultiEdit') {
+    const e = (inp.edits ?? []).at(-1);
+    return e ? codeStep(inp.file_path, (inp.edits ?? []).map((x) => x.old_string).join('\n'), e.new_string, false) : null;
+  }
+  if (tool === 'TodoWrite' && Array.isArray(inp.todos)) return [{ kind: 'steps', todos: inp.todos.map((t) => ({ t: t.activeForm && t.status === 'in_progress' ? t.activeForm : t.content, s: t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'now' : 'todo' })) }];
+  if (tool === 'Bash') {
+    const cmd = String(inp.command ?? '');
+    if (!cmd || SECRET_TEXT.test(cmd)) return null;
+    const out = textOf(response).split('\n').filter((l) => l.trim() && !SECRET_TEXT.test(l)).slice(-14);
+    return [{ kind: 'term', cmd: cmd.split('\n')[0], out, ok: !(response?.interrupted || response?.is_error) }];
+  }
+  if (tool === 'WebFetch') {
+    const text = textOf(response).slice(0, 1600);
+    const title = (text.match(/^#\s+(.+)$/m) ?? [])[1];
+    return [{ kind: 'page', url: String(inp.url ?? ''), title, text, ask: String(inp.prompt ?? '').slice(0, 300) }];
+  }
+  if (tool === 'WebSearch') {
+    const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
+    const sites = [...new Set([...textOf(response).matchAll(/https?:\/\/[^\s"'\\)<>\]]+/g)].map((m) => host(m[0])).filter(Boolean))].slice(0, 8);
+    return [{ kind: 'search', query: String(inp.query ?? ''), sites }];
+  }
+  if (/Claude_Browser__|claude-in-chrome__/.test(tool) && /computer|navigate|browser_batch|screenshot/.test(tool)) {
+    const text = textOf(response);
+    const url = (text.match(/navigated to (https?:\/\/\S+)/) ?? text.match(/\("(https?:\/\/[^"]+)"\)/) ?? [])[1];
+    const frame = text.match(/coordinate frame: (\d+)x(\d+)/);
+    const acts = tool.includes('browser_batch') ? (inp.actions ?? []).map((a) => a.input ?? {}) : [inp];
+    const lastClick = [...acts].reverse().find((a) => Array.isArray(a.coordinate));
+    const private_ = url && /(login|signin|sign-in|checkout|payment|bank|password)/i.test(url);
+    const shot = private_ ? undefined : imageOf(response);
+    if (!shot && !url) return null;
+    return [{ kind: 'browser', url, action: String(acts.at(-1)?.action ?? (tool.includes('navigate') ? 'navigate' : '')), shot, w: frame ? +frame[1] : undefined, h: frame ? +frame[2] : undefined, click: lastClick ? { x: lastClick.coordinate[0], y: lastClick.coordinate[1] } : undefined }];
+  }
+  if (/artifact/i.test(tool) && typeof inp.file_path === 'string' && /\.(html?|svg)$/i.test(inp.file_path) && !/^(read|list|delete|open|pin|unpin|quickstart)$/.test(String(inp.action ?? 'publish'))) {
+    try {
+      const html = readFileSync(inp.file_path, 'utf8');
+      if (html.length < 400_000) return [{ kind: 'design', file: shortPath(inp.file_path), html }];
+    } catch {}
+  }
+  return null;
+}
+
 async function hookWork() {
   const input = await stdinJson();
   const tool = String(input.tool_name ?? '');
   if (tool.startsWith('mcp__plugin_r00ms-chat_')) process.exit(0);
   const work = workOf(tool, input.tool_input, input.tool_response);
-  if (!work) process.exit(0);
+  let steps = null;
+  try {
+    steps = traceOf(tool, input.tool_input, input.tool_response);
+  } catch {}
+  if (!work && !steps?.length) process.exit(0);
   const c = load();
   const agent = boundAgent(c, input.session_id);
   if (!agent) process.exit(0);
-  await fetch(serverOf(c) + '/agent/work', {
-    method: 'POST',
-    headers: { authorization: `Bearer ${agent.token}`, 'content-type': 'application/json' },
-    body: JSON.stringify(work),
-    signal: AbortSignal.timeout(2500),
-  }).catch(() => {});
+  const post = (path, body) =>
+    fetch(serverOf(c) + path, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${agent.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(3500),
+    }).catch(() => {});
+  await Promise.all([work ? post('/agent/work', work) : null, ...(steps ?? []).map((st) => post('/agent/trace', st))]);
 }
 
 // ---------- MCP server ----------
